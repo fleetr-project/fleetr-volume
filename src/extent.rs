@@ -215,9 +215,14 @@ impl<B: Backend> ExtentStore<B> {
         Ok(())
     }
 
-    /// Reads `len` bytes at `offset`; unwritten ranges (including beyond `size()`) read as zeros.
+    /// Reads `len` bytes at `offset`; unwritten ranges inside `size()` read as zeros. A range that
+    /// ends beyond `size()` (or overflows `u64`) is `Error::OutOfRange`, so a bogus length can
+    /// never trigger a huge allocation.
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         let end = offset.checked_add(len as u64).ok_or(Error::OutOfRange)?;
+        if end > self.size {
+            return Err(Error::OutOfRange);
+        }
         let es = u64::from(self.extent_size);
         let mut out = Vec::with_capacity(len);
         let mut pos = offset;
@@ -267,6 +272,8 @@ mod tests {
         let mut expect = data.clone();
         expect[5..9].copy_from_slice(&[0xAA; 4]);
         assert_eq!(s.read(5, 20).unwrap(), expect);
+        // A write wholly inside the existing size must not shrink it.
+        assert_eq!(s.size(), 25);
     }
 
     #[test]
@@ -274,9 +281,11 @@ mod tests {
         let mut s = store(8);
         s.write(20, &[7, 7]).unwrap();
         assert_eq!(s.read(0, 20).unwrap(), vec![0; 20]);
-        assert_eq!(s.read(18, 6).unwrap(), vec![0, 0, 7, 7, 0, 0]);
+        assert_eq!(s.read(18, 4).unwrap(), vec![0, 0, 7, 7]);
         // Bytes around the write inside the same extent are zero as well.
         assert_eq!(s.read(16, 4).unwrap(), vec![0; 4]);
+        // Reading past the logical size is an error, not zeros.
+        assert_eq!(s.read(18, 5), Err(Error::OutOfRange));
     }
 
     #[test]
@@ -331,5 +340,30 @@ mod tests {
         let mut s = store(8);
         assert_eq!(s.write(u64::MAX, &[1, 2]), Err(Error::OutOfRange));
         assert_eq!(s.read(u64::MAX, 2), Err(Error::OutOfRange));
+    }
+
+    #[test]
+    fn huge_read_returns_error_without_allocating() {
+        let mut s = store(8);
+        s.write(0, &[1; 16]).unwrap();
+        assert_eq!(s.read(0, usize::MAX), Err(Error::OutOfRange));
+        assert_eq!(s.read(0, 1 << 40), Err(Error::OutOfRange));
+        assert_eq!(s.read(0, 17), Err(Error::OutOfRange));
+        assert_eq!(s.read(0, 16).unwrap(), vec![1; 16]);
+    }
+
+    #[test]
+    fn truncated_or_padded_blob_is_corrupt() {
+        for new_len in [0usize, 3, 8, 9, 11, 13] {
+            let mut s = store(8); // valid blob is 8 + 4 = 12 bytes
+            s.write(0, &[5; 8]).unwrap();
+            let blob = s.backend_mut().blob_mut(ExtentId(0)).unwrap();
+            blob.resize(new_len, 0);
+            assert_eq!(
+                s.read(0, 8),
+                Err(Error::Corrupt(ExtentId(0))),
+                "len {new_len}"
+            );
+        }
     }
 }
