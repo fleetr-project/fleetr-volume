@@ -387,6 +387,25 @@ mod tests {
     }
 
     #[test]
+    fn generation_is_bumped_exactly_once_per_successful_write() {
+        let mut s = store(8);
+        assert_eq!(s.generation(), 0);
+        s.write(0, &[1; 4]).unwrap(); // single extent
+        assert_eq!(s.generation(), 1);
+        s.write(5, &[2; 20]).unwrap(); // spans extents 0..=3
+        assert_eq!(s.generation(), 2);
+        s.write(0, &[]).unwrap(); // empty write
+        assert_eq!(s.generation(), 2);
+        assert_eq!(s.write(u64::MAX, &[1, 2]), Err(Error::OutOfRange));
+        assert_eq!(s.generation(), 2);
+        s.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        assert_eq!(s.write(0, &[9]), Err(Error::Corrupt(ExtentId(0)))); // failed write
+        assert_eq!(s.generation(), 2);
+        s.write(16, &[3]).unwrap();
+        assert_eq!(s.generation(), 3);
+    }
+
+    #[test]
     fn truncated_or_padded_blob_is_corrupt() {
         for new_len in [0usize, 3, 8, 9, 11, 13] {
             let mut s = store(8); // valid blob is 8 + 4 = 12 bytes
