@@ -120,6 +120,10 @@ pub enum Output {
         token: u64,
         error: Error,
     },
+    /// The head refused an empty client write; nothing was applied or replicated.
+    WriteRejected {
+        token: u64,
+    },
     /// Result of a [`Input::Read`] served by the tail.
     ReadDone(Result<Vec<u8>, Error>),
     /// The request must go to `head` (writes) or `tail` (reads) instead.
@@ -248,10 +252,8 @@ impl<B: Backend> Replica<B> {
             return;
         }
         if data.is_empty() {
-            out.push(Output::WriteComplete {
-                seq: self.store.generation(),
-                token: Some(token),
-            });
+            // An empty write has no sequence number of its own, so it cannot follow the ack path.
+            out.push(Output::WriteRejected { token });
             return;
         }
         if let Err(error) = self.store.write(offset, &data) {
@@ -747,6 +749,7 @@ mod tests {
             };
             write(&mut c, &mut model, 1, 20);
             // Writes are in flight: the old head still has unacked writes.
+            let acked_before = c.completed.iter().map(|(s, _)| *s).max().unwrap_or(0);
             c.kill(victim);
             c.queue.retain(|(_, to, _)| *to != n(victim));
             c.reconfigure(survivors, 2);
@@ -761,6 +764,11 @@ mod tests {
             // Every write that was acknowledged to a client is readable from the tail.
             let tail = *survivors.last().unwrap();
             assert_eq!(c.contents(tail), model.0, "victim {victim} seed {seed}");
+            // Independent of the model: writes acked before the kill are still on the tail.
+            assert!(
+                c.replicas[&n(tail)].store().generation() >= acked_before,
+                "victim {victim} seed {seed}: acked {acked_before} lost"
+            );
             assert!(c.completed.len() > before, "seed {seed}");
             let s = c.replicas[&n(tail)].store();
             let read = c.apply(
@@ -973,6 +981,31 @@ mod tests {
         assert_eq!(outs, vec![Output::Redirect { to: Some(n(1)) }]);
         let outs = c.apply(n(1), Input::Read { offset: 0, len: 0 });
         assert_eq!(outs, vec![Output::Redirect { to: Some(n(3)) }]);
+    }
+
+    #[test]
+    fn empty_write_is_rejected_and_never_completes_early() {
+        let mut c = Cluster::new(&[1, 2, 3], 1, 0);
+        c.apply(
+            n(1),
+            Input::ClientWrite {
+                token: 1,
+                offset: 0,
+                data: vec![1; 4],
+            },
+        );
+        let outs = c.apply(
+            n(1),
+            Input::ClientWrite {
+                token: 2,
+                offset: 0,
+                data: vec![],
+            },
+        );
+        assert_eq!(outs, vec![Output::WriteRejected { token: 2 }]);
+        assert!(c.completed.is_empty(), "no completion before the tail ack");
+        c.settle(1);
+        assert_eq!(c.completed, vec![(1, Some(1))]);
     }
 
     #[test]
