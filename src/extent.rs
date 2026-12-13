@@ -169,6 +169,41 @@ impl<B: Backend> ExtentStore<B> {
             .collect()
     }
 
+    /// Returns the verified payload of one extent (all zeros if never written). Used to ship
+    /// extents to a lagging replica.
+    pub fn read_extent(&self, id: ExtentId) -> Result<Vec<u8>, Error> {
+        self.load(id)
+    }
+
+    /// Installs whole extent payloads received from a peer and moves the store to `generation`
+    /// and at least `size`. A payload whose length is not `extent_size` is `Error::Corrupt`, and
+    /// a `generation` below the current one is `Error::OutOfRange`; nothing changes on error.
+    pub fn install(
+        &mut self,
+        generation: u64,
+        size: u64,
+        extents: Vec<(ExtentId, Vec<u8>)>,
+    ) -> Result<(), Error> {
+        if generation < self.generation {
+            return Err(Error::OutOfRange);
+        }
+        if let Some((id, _)) = extents
+            .iter()
+            .find(|(_, p)| p.len() != self.extent_size as usize)
+        {
+            return Err(Error::Corrupt(*id));
+        }
+        for (id, mut payload) in extents {
+            let crc = crc32(&payload);
+            payload.extend_from_slice(&crc.to_le_bytes());
+            self.backend.write(id, payload);
+            self.dirty.insert(id, generation);
+        }
+        self.generation = generation;
+        self.size = self.size.max(size);
+        Ok(())
+    }
+
     /// Loads and verifies an extent payload; a never-written extent is all zeros.
     fn load(&self, id: ExtentId) -> Result<Vec<u8>, Error> {
         let n = self.extent_size as usize;
@@ -418,5 +453,23 @@ mod tests {
                 "len {new_len}"
             );
         }
+    }
+
+    #[test]
+    fn install_moves_generation_and_rejects_bad_payloads() {
+        let mut s = store(8);
+        s.write(0, &[1; 8]).unwrap();
+        let mut t = store(8);
+        let payload = s.read_extent(ExtentId(0)).unwrap();
+        assert_eq!(
+            t.install(5, 8, vec![(ExtentId(0), vec![0; 3])]),
+            Err(Error::Corrupt(ExtentId(0)))
+        );
+        assert_eq!(t.generation(), 0);
+        t.install(5, 8, vec![(ExtentId(0), payload)]).unwrap();
+        assert_eq!((t.generation(), t.size()), (5, 8));
+        assert_eq!(t.read(0, 8).unwrap(), vec![1; 8]);
+        assert_eq!(t.dirty_since(4), vec![ExtentId(0)]);
+        assert_eq!(t.install(4, 8, vec![]), Err(Error::OutOfRange));
     }
 }
