@@ -2,3 +2,4 @@
 
 pub mod chain;
 pub mod extent;
+pub mod share;
