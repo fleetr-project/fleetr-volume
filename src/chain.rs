@@ -984,6 +984,28 @@ mod tests {
     }
 
     #[test]
+    fn ack_travels_up_the_chain_without_any_tick() {
+        let mut c = Cluster::new(&[1, 2, 3], 1, 0);
+        c.apply(
+            n(1),
+            Input::ClientWrite {
+                token: 7,
+                offset: 0,
+                data: vec![1; 4],
+            },
+        );
+        // Deliver strictly FIFO and never tick: completion must come from the relayed ack.
+        while !c.queue.is_empty() {
+            let (from, to, msg) = c.queue.remove(0);
+            c.apply(to, Input::Recv { from, msg });
+        }
+        assert_eq!(c.completed, vec![(1, Some(7))]);
+        for id in [1, 2, 3] {
+            assert_eq!(c.replicas[&n(id)].pending_len(), 0);
+        }
+    }
+
+    #[test]
     fn empty_write_is_rejected_and_never_completes_early() {
         let mut c = Cluster::new(&[1, 2, 3], 1, 0);
         c.apply(
