@@ -11,6 +11,11 @@ use std::fmt;
 /// Default extent size: 1 MiB.
 pub const DEFAULT_EXTENT_SIZE: u32 = 1 << 20;
 
+/// Maximum length of a single `read`.
+// shortcut: reads are materialised into one Vec, so a fixed cap keeps allocation bounded; revisit
+// when callers need larger ranges (switch to a streaming/iterator read API).
+pub const MAX_READ_LEN: usize = 64 << 20;
+
 /// Identifier of an extent: its index inside the volume (`offset / extent_size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExtentId(pub u64);
@@ -215,12 +220,12 @@ impl<B: Backend> ExtentStore<B> {
         Ok(())
     }
 
-    /// Reads `len` bytes at `offset`; unwritten ranges inside `size()` read as zeros. A range that
-    /// ends beyond `size()` (or overflows `u64`) is `Error::OutOfRange`, so a bogus length can
-    /// never trigger a huge allocation.
+    /// Reads `len` bytes at `offset`; unwritten ranges inside `size()` read as zeros. A length
+    /// above [`MAX_READ_LEN`], or a range that ends beyond `size()` (or overflows `u64`), is
+    /// `Error::OutOfRange`, so the result buffer is always bounded by `MAX_READ_LEN`.
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         let end = offset.checked_add(len as u64).ok_or(Error::OutOfRange)?;
-        if end > self.size {
+        if len > MAX_READ_LEN || end > self.size {
             return Err(Error::OutOfRange);
         }
         let es = u64::from(self.extent_size);
@@ -350,6 +355,19 @@ mod tests {
         assert_eq!(s.read(0, 1 << 40), Err(Error::OutOfRange));
         assert_eq!(s.read(0, 17), Err(Error::OutOfRange));
         assert_eq!(s.read(0, 16).unwrap(), vec![1; 16]);
+    }
+
+    #[test]
+    fn read_length_is_capped_even_inside_a_sparse_size() {
+        let mut s = store(8);
+        s.write(1 << 40, &[1]).unwrap(); // size is now 2^40 + 1
+        assert_eq!(s.read(0, 1 << 40), Err(Error::OutOfRange));
+        assert_eq!(s.read(0, MAX_READ_LEN + 1), Err(Error::OutOfRange));
+        // A read of exactly the cap is still served (zeros from the sparse hole).
+        let v = s.read(0, MAX_READ_LEN).unwrap();
+        assert_eq!(v.len(), MAX_READ_LEN);
+        assert!(v.iter().all(|&b| b == 0));
+        assert_eq!(s.read(1 << 40, 1).unwrap(), vec![1]);
     }
 
     #[test]
