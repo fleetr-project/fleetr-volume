@@ -123,11 +123,12 @@ impl<B: Backend> ExtentStore<B> {
             return Err(Error::InvalidExtentSize);
         }
         // shortcut: the logical size is not persisted; a reopened store reports the extent-aligned
-        // upper bound of the highest stored extent. Revisit when volumes get a metadata record.
-        let size = backend
-            .list()
-            .last()
-            .map_or(0, |id| (id.0 + 1) * u64::from(extent_size));
+        // upper bound of the highest stored extent, saturating at `u64::MAX` for the topmost
+        // extents. Revisit when volumes get a metadata record.
+        let size = backend.list().last().map_or(0, |id| {
+            id.0.saturating_add(1)
+                .saturating_mul(u64::from(extent_size))
+        });
         Ok(Self {
             backend,
             extent_size,
@@ -368,6 +369,21 @@ mod tests {
         assert_eq!(v.len(), MAX_READ_LEN);
         assert!(v.iter().all(|&b| b == 0));
         assert_eq!(s.read(1 << 40, 1).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn reopening_a_backend_with_the_top_extent_does_not_overflow() {
+        let mut s = store(8);
+        s.write(u64::MAX - 7, &[1]).unwrap(); // lands in extent 2^61 - 1
+        assert_eq!(s.size(), u64::MAX - 6);
+        let reopened = ExtentStore::with_extent_size(s.backend().clone(), 8).unwrap();
+        assert_eq!(reopened.size(), u64::MAX); // extent-aligned bound saturates
+        assert_eq!(reopened.read(u64::MAX - 7, 1).unwrap(), vec![1]);
+        // Extent size 1 with the very last addressable byte.
+        let mut t = store(1);
+        t.write(u64::MAX - 1, &[2]).unwrap();
+        let reopened = ExtentStore::with_extent_size(t.backend().clone(), 1).unwrap();
+        assert_eq!(reopened.size(), u64::MAX);
     }
 
     #[test]
