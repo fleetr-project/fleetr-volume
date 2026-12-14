@@ -1062,6 +1062,41 @@ mod tests {
         );
     }
     #[test]
+    fn lost_catch_up_is_retried_without_an_epoch_bump() {
+        // The new tail's CatchUp is lost. The predecessors' pending maps are empty (everything
+        // was acked), so their Tick resend cannot fill the gap: only a gap-triggered CatchUp can.
+        let mut c = Cluster::new(&[1, 2], 5, 0);
+        for i in 0..5u64 {
+            c.apply(
+                n(1),
+                Input::ClientWrite {
+                    token: i,
+                    offset: i * 8,
+                    data: vec![i as u8 + 1; 8],
+                },
+            );
+        }
+        c.settle(1);
+        assert_eq!(c.replicas[&n(1)].pending_len(), 0);
+        c.add_standby(3);
+        c.reconfigure(&[1, 2, 3], 2);
+        c.queue
+            .retain(|(_, _, m)| !matches!(m, Message::CatchUp { .. }));
+        c.apply(
+            n(1),
+            Input::ClientWrite {
+                token: 99,
+                offset: 40,
+                data: vec![9; 8],
+            },
+        );
+        c.settle(1);
+        assert!(c.completed.contains(&(6, Some(99))));
+        assert_eq!(c.replicas[&n(3)].store().generation(), 6);
+        assert_eq!(c.contents(3), c.contents(1));
+    }
+
+    #[test]
     fn gap_forward_requests_catch_up_once_per_tick() {
         let chain = Chain::new(vec![n(1), n(2)], 1);
         let mut r = replica(2, &chain);
