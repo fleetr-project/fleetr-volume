@@ -160,6 +160,8 @@ pub struct Replica<B: Backend> {
     pending: BTreeMap<u64, Pending>,
     /// Highest sequence number known to be applied by the tail.
     acked: u64,
+    /// A gap-triggered `CatchUp` was sent since the last `Tick`; bounds the retry to one per tick.
+    catch_up_sent: bool,
 }
 
 impl<B: Backend> Replica<B> {
@@ -175,6 +177,7 @@ impl<B: Backend> Replica<B> {
             store,
             pending: BTreeMap::new(),
             acked: 0,
+            catch_up_sent: false,
         }
     }
 
@@ -239,7 +242,10 @@ impl<B: Backend> Replica<B> {
             }
             Input::Recv { from, msg } => self.recv(from, msg, &mut out),
             Input::Reconfigure(chain) => self.reconfigure(chain, &mut out),
-            Input::Tick => self.resend_pending(0, &mut out),
+            Input::Tick => {
+                self.catch_up_sent = false;
+                self.resend_pending(0, &mut out);
+            }
         }
         out
     }
@@ -329,7 +335,13 @@ impl<B: Backend> Replica<B> {
         let generation = self.store.generation();
         let epoch = self.chain.epoch;
         if seq > generation + 1 {
-            // A gap (a lost or reordered message): drop; the predecessor's Tick resends it.
+            // A gap: a lost or reordered message, or a lost `CatchUp`/`Snapshot`. Drop it and ask
+            // the sender to catch us up, at most once per Tick so a burst of gap forwards cannot
+            // trigger a burst of snapshots. The next Tick re-arms the request if it was lost.
+            if !self.catch_up_sent {
+                self.catch_up_sent = true;
+                out.push(self.send(from, Message::CatchUp { epoch, generation }));
+            }
             return;
         }
         if seq <= generation {
@@ -1048,5 +1060,43 @@ mod tests {
                 token: Some(4)
             }]
         );
+    }
+    #[test]
+    fn gap_forward_requests_catch_up_once_per_tick() {
+        let chain = Chain::new(vec![n(1), n(2)], 1);
+        let mut r = replica(2, &chain);
+        let gap = |seq| Input::Recv {
+            from: n(1),
+            msg: Message::Forward {
+                epoch: 1,
+                seq,
+                offset: 0,
+                data: vec![1],
+            },
+        };
+        let catch_ups = |outs: &[Output]| {
+            outs.iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        Output::Send {
+                            msg: Message::CatchUp { .. },
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        // Two gap forwards in a row: only the first asks for catch-up.
+        assert_eq!(catch_ups(&r.step(gap(5))), 1);
+        assert_eq!(catch_ups(&r.step(gap(6))), 0);
+        // A Tick re-arms the request, so a lost CatchUp is retried.
+        r.step(Input::Tick);
+        let outs = r.step(gap(7));
+        assert_eq!(catch_ups(&outs), 1);
+        assert!(outs.iter().any(|o| matches!(
+            o,
+            Output::Send { to, msg: Message::CatchUp { generation: 0, epoch: 1 } } if *to == n(1)
+        )));
     }
 }

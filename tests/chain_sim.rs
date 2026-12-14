@@ -20,7 +20,6 @@ const EXTENT_SIZE: u32 = 16;
 const SPACE: u64 = 64;
 const WORKLOAD_TICKS: u64 = 320;
 const SETTLE_TICKS: u64 = 400;
-const RECONFIG_PERIOD: u64 = 30;
 
 /// The persisted extent blobs of one replica; shared with the host so that they survive a crash.
 #[derive(Clone, Default)]
@@ -240,14 +239,6 @@ fn run(seed: u64) -> RunReport {
                 reconfigure(&mut sim, &c.clone());
                 pending_reconf = None;
             }
-        }
-        // shortcut: a lost `CatchUp` or `Snapshot` is never retried by the replicas themselves
-        // (a gap `Forward` only waits for the predecessor's resend), so the coordinator re-issues
-        // the chain under a new epoch every `RECONFIG_PERIOD` ticks, which restarts catch-up.
-        // Revisit when replicas retry catch-up on their own (follow-up Issue linked in the PR).
-        if t % RECONFIG_PERIOD == RECONFIG_PERIOD - 1 && pending_reconf.is_none() {
-            epoch += 1;
-            reconfigure(&mut sim, &chain(&members, epoch));
         }
         if sim.rng().chance(400) {
             let offset = sim.rng().below(SPACE - 1);
