@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "Shared storage: extent-based block store, chain replication, RWX share, locality hints (Phase 2)."
 publish = false
+
+[dev-dependencies]
+fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
