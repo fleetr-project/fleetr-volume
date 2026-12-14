@@ -1061,6 +1061,7 @@ mod tests {
             }]
         );
     }
+
     #[test]
     fn lost_catch_up_is_retried_without_an_epoch_bump() {
         // The new tail's CatchUp is lost. The predecessors' pending maps are empty (everything
