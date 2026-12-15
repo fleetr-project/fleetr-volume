@@ -4,6 +4,21 @@
 //! [`Backend`] as `payload (extent_size bytes) || crc32 (4 bytes, little endian)`. The core never
 //! performs real I/O: the backend is a trait, and [`MemBackend`] is the deterministic in-memory
 //! implementation used by tests and the simulator.
+//!
+//! # Durable metadata
+//!
+//! Besides extents, the backend holds one metadata record (a separate slot, [`Backend::read_meta`]
+//! / [`Backend::write_meta`], so it can never collide with a user extent id): magic `FXM1`,
+//! extent size, logical size, generation and the dirty map (extent -> generation of its last
+//! write), followed by a CRC-32 of everything before it. A corrupt or mismatching record is
+//! [`Error::CorruptMeta`] on open, never a silent reset to generation 0.
+//!
+//! Crash-consistency contract: a write stores its extents first and the metadata record last.
+//! A crash in between leaves the extents ahead of the record; reopening yields the metadata of
+//! the previous write (size, generation and dirty map of the last completed write), so the
+//! reported size and generation are never ahead of the data. A backend without a record (written
+//! before this record existed) reopens with the derived size, generation 0 and an empty dirty
+//! map, and gets a record on its next write.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,6 +40,8 @@ pub struct ExtentId(pub u64);
 pub enum Error {
     /// The stored CRC (or length) of this extent does not match its payload.
     Corrupt(ExtentId),
+    /// The metadata record is damaged or was written for a different extent size.
+    CorruptMeta,
     /// The configured extent size is zero.
     InvalidExtentSize,
     /// `offset + len` does not fit in a `u64`.
@@ -35,6 +52,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Corrupt(id) => write!(f, "extent {} is corrupt", id.0),
+            Error::CorruptMeta => write!(f, "volume metadata record is corrupt"),
             Error::InvalidExtentSize => write!(f, "extent size must be non-zero"),
             Error::OutOfRange => write!(f, "offset + length overflows u64"),
         }
@@ -51,12 +69,17 @@ pub trait Backend {
     fn write(&mut self, id: ExtentId, bytes: Vec<u8>);
     /// Lists all stored extents in ascending order.
     fn list(&self) -> Vec<ExtentId>;
+    /// Returns the metadata record, or `None` if none was ever written.
+    fn read_meta(&self) -> Option<Vec<u8>>;
+    /// Replaces the metadata record. Must not affect extents.
+    fn write_meta(&mut self, bytes: Vec<u8>);
 }
 
 /// Deterministic in-memory backend.
 #[derive(Debug, Default, Clone)]
 pub struct MemBackend {
     extents: BTreeMap<ExtentId, Vec<u8>>,
+    meta: Option<Vec<u8>>,
 }
 
 impl MemBackend {
@@ -67,6 +90,16 @@ impl MemBackend {
     /// Test hook: mutable access to a stored blob, used to simulate bit rot.
     pub fn blob_mut(&mut self, id: ExtentId) -> Option<&mut Vec<u8>> {
         self.extents.get_mut(&id)
+    }
+
+    /// Test hook: mutable access to the metadata record.
+    pub fn meta_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.meta.as_mut()
+    }
+
+    /// Test hook: drops the metadata record, as in a backend written before it existed.
+    pub fn clear_meta(&mut self) {
+        self.meta = None;
     }
 }
 
@@ -81,6 +114,14 @@ impl Backend for MemBackend {
 
     fn list(&self) -> Vec<ExtentId> {
         self.extents.keys().copied().collect()
+    }
+
+    fn read_meta(&self) -> Option<Vec<u8>> {
+        self.meta.clone()
+    }
+
+    fn write_meta(&mut self, bytes: Vec<u8>) {
+        self.meta = Some(bytes);
     }
 }
 
@@ -98,6 +139,53 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+const META_MAGIC: &[u8; 4] = b"FXM1";
+
+fn encode_meta(
+    extent_size: u32,
+    size: u64,
+    generation: u64,
+    dirty: &BTreeMap<ExtentId, u64>,
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(36 + dirty.len() * 16);
+    v.extend_from_slice(META_MAGIC);
+    v.extend_from_slice(&extent_size.to_le_bytes());
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&generation.to_le_bytes());
+    v.extend_from_slice(&(dirty.len() as u64).to_le_bytes());
+    for (id, g) in dirty {
+        v.extend_from_slice(&id.0.to_le_bytes());
+        v.extend_from_slice(&g.to_le_bytes());
+    }
+    let crc = crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+type Meta = (u64, u64, BTreeMap<ExtentId, u64>);
+
+fn decode_meta(raw: &[u8], extent_size: u32) -> Result<Meta, Error> {
+    if raw.len() < 32 || &raw[..4] != META_MAGIC {
+        return Err(Error::CorruptMeta);
+    }
+    let (body, crc) = raw.split_at(raw.len() - 4);
+    if crc32(body) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
+        return Err(Error::CorruptMeta);
+    }
+    let u64_at = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().expect("8 bytes"));
+    if u32::from_le_bytes(body[4..8].try_into().expect("4 bytes")) != extent_size {
+        return Err(Error::CorruptMeta);
+    }
+    let (size, generation, count) = (u64_at(8), u64_at(16), u64_at(24));
+    if count.checked_mul(16) != Some((body.len() - 32) as u64) {
+        return Err(Error::CorruptMeta);
+    }
+    let dirty = (0..count as usize)
+        .map(|i| (ExtentId(u64_at(32 + i * 16)), u64_at(40 + i * 16)))
+        .collect();
+    Ok((size, generation, dirty))
+}
+
 /// An extent-based volume on top of a [`Backend`].
 #[derive(Debug)]
 pub struct ExtentStore<B: Backend> {
@@ -106,8 +194,8 @@ pub struct ExtentStore<B: Backend> {
     size: u64,
     generation: u64,
     /// Generation of the last write that touched each extent.
-    // shortcut: dirty tracking is in memory only and restarts at generation 0 after reopening a
-    // backend; revisit when replication needs durable catch-up state (chain replication Issue).
+    // shortcut: the whole dirty map is re-serialised on every write (O(dirty extents)); revisit
+    // when volumes are large enough for that to show up (switch to an append-only delta log).
     dirty: BTreeMap<ExtentId, u64>,
 }
 
@@ -122,19 +210,24 @@ impl<B: Backend> ExtentStore<B> {
         if extent_size == 0 {
             return Err(Error::InvalidExtentSize);
         }
-        // shortcut: the logical size is not persisted; a reopened store reports the extent-aligned
-        // upper bound of the highest stored extent, saturating at `u64::MAX` for the topmost
-        // extents. Revisit when volumes get a metadata record.
-        let size = backend.list().last().map_or(0, |id| {
-            id.0.saturating_add(1)
-                .saturating_mul(u64::from(extent_size))
-        });
+        let (size, generation, dirty) = match backend.read_meta() {
+            Some(raw) => decode_meta(&raw, extent_size)?,
+            None => {
+                // Legacy backend without a record: extent-aligned upper bound of the highest
+                // stored extent, saturating at `u64::MAX` for the topmost extents.
+                let size = backend.list().last().map_or(0, |id| {
+                    id.0.saturating_add(1)
+                        .saturating_mul(u64::from(extent_size))
+                });
+                (size, 0, BTreeMap::new())
+            }
+        };
         Ok(Self {
             backend,
             extent_size,
             size,
-            generation: 0,
-            dirty: BTreeMap::new(),
+            generation,
+            dirty,
         })
     }
 
@@ -201,7 +294,13 @@ impl<B: Backend> ExtentStore<B> {
         }
         self.generation = generation;
         self.size = self.size.max(size);
+        self.persist_meta();
         Ok(())
+    }
+
+    fn persist_meta(&mut self) {
+        let raw = encode_meta(self.extent_size, self.size, self.generation, &self.dirty);
+        self.backend.write_meta(raw);
     }
 
     /// Loads and verifies an extent payload; a never-written extent is all zeros.
@@ -253,6 +352,7 @@ impl<B: Backend> ExtentStore<B> {
             self.dirty.insert(id, self.generation);
         }
         self.size = self.size.max(end);
+        self.persist_meta();
         Ok(())
     }
 
@@ -411,13 +511,19 @@ mod tests {
         let mut s = store(8);
         s.write(u64::MAX - 7, &[1]).unwrap(); // lands in extent 2^61 - 1
         assert_eq!(s.size(), u64::MAX - 6);
-        let reopened = ExtentStore::with_extent_size(s.backend().clone(), 8).unwrap();
-        assert_eq!(reopened.size(), u64::MAX); // extent-aligned bound saturates
+        let exact = ExtentStore::with_extent_size(s.backend().clone(), 8).unwrap();
+        assert_eq!(exact.size(), u64::MAX - 6); // persisted size is byte-exact
+        let mut legacy = s.backend().clone();
+        legacy.clear_meta();
+        let reopened = ExtentStore::with_extent_size(legacy, 8).unwrap();
+        assert_eq!(reopened.size(), u64::MAX); // legacy extent-aligned bound saturates
         assert_eq!(reopened.read(u64::MAX - 7, 1).unwrap(), vec![1]);
         // Extent size 1 with the very last addressable byte.
         let mut t = store(1);
         t.write(u64::MAX - 1, &[2]).unwrap();
-        let reopened = ExtentStore::with_extent_size(t.backend().clone(), 1).unwrap();
+        let mut legacy = t.backend().clone();
+        legacy.clear_meta();
+        let reopened = ExtentStore::with_extent_size(legacy, 1).unwrap();
         assert_eq!(reopened.size(), u64::MAX);
     }
 
@@ -471,5 +577,96 @@ mod tests {
         assert_eq!(t.read(0, 8).unwrap(), vec![1; 8]);
         assert_eq!(t.dirty_since(4), vec![ExtentId(0)]);
         assert_eq!(t.install(4, 8, vec![]), Err(Error::OutOfRange));
+    }
+
+    fn reopen(s: &ExtentStore<MemBackend>) -> Result<ExtentStore<MemBackend>, Error> {
+        ExtentStore::with_extent_size(s.backend().clone(), 8)
+    }
+
+    #[test]
+    fn reopen_preserves_exact_size_generation_and_dirty() {
+        let mut s = store(8);
+        s.write(0, &[1; 8]).unwrap(); // gen 1: extent 0
+        s.write(10, &[2; 3]).unwrap(); // gen 2: extent 1, ends mid-extent
+        s.write(3, &[3]).unwrap(); // gen 3: extent 0
+        let mut r = reopen(&s).unwrap();
+        assert_eq!(r.size(), 13); // byte-exact, not 16
+        assert_eq!(r.generation(), 3);
+        assert_eq!(r.dirty_since(0), vec![ExtentId(0), ExtentId(1)]);
+        assert_eq!(r.dirty_since(2), vec![ExtentId(0)]);
+        assert_eq!(r.dirty_since(3), vec![]);
+        assert_eq!(r.read(0, 13).unwrap(), s.read(0, 13).unwrap());
+        r.write(20, &[4]).unwrap();
+        assert_eq!(r.generation(), 4); // monotonic across reopen
+        assert_eq!(reopen(&r).unwrap().generation(), 4);
+    }
+
+    #[test]
+    fn install_is_durable() {
+        let mut s = store(8);
+        s.write(0, &[1; 8]).unwrap();
+        let payload = s.read_extent(ExtentId(0)).unwrap();
+        let mut t = store(8);
+        t.install(5, 6, vec![(ExtentId(0), payload)]).unwrap();
+        let r = reopen(&t).unwrap();
+        assert_eq!((r.generation(), r.size()), (5, 6));
+        assert_eq!(r.dirty_since(4), vec![ExtentId(0)]);
+    }
+
+    #[test]
+    fn crash_between_data_and_meta_yields_previous_state() {
+        let mut s = store(8);
+        s.write(0, &[1; 8]).unwrap();
+        let before = s.backend().clone(); // metadata of the completed write
+        s.write(8, &[2; 4]).unwrap();
+        // Simulate the crash: new extent 1 reached the backend, the metadata did not.
+        let mut crashed = before;
+        crashed.write(ExtentId(1), s.backend().read(ExtentId(1)).unwrap());
+        let r = ExtentStore::with_extent_size(crashed, 8).unwrap();
+        assert_eq!((r.size(), r.generation()), (8, 1));
+        assert_eq!(r.dirty_since(0), vec![ExtentId(0)]);
+        assert_eq!(r.read(0, 8).unwrap(), vec![1; 8]);
+    }
+
+    #[test]
+    fn legacy_backend_without_meta_derives_old_values_then_persists() {
+        let mut s = store(8);
+        s.write(0, &[1; 8]).unwrap();
+        s.write(8, &[2; 3]).unwrap();
+        let mut legacy = s.backend().clone();
+        legacy.clear_meta();
+        let mut r = ExtentStore::with_extent_size(legacy, 8).unwrap();
+        assert_eq!((r.size(), r.generation()), (16, 0));
+        assert_eq!(r.dirty_since(0), vec![]);
+        r.write(0, &[9]).unwrap();
+        let again = reopen(&r).unwrap();
+        assert_eq!((again.size(), again.generation()), (16, 1));
+        assert_eq!(again.dirty_since(0), vec![ExtentId(0)]);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_meta_is_an_error_not_a_reset() {
+        let mut s = store(8);
+        s.write(0, &[1; 12]).unwrap();
+        for i in [0usize, 5, 12, 20, 33] {
+            let mut b = s.backend().clone();
+            b.meta_mut().unwrap()[i] ^= 1;
+            assert_eq!(
+                ExtentStore::with_extent_size(b, 8).unwrap_err(),
+                Error::CorruptMeta,
+                "byte {i}"
+            );
+        }
+        let mut b = s.backend().clone();
+        b.meta_mut().unwrap().truncate(10);
+        assert_eq!(
+            ExtentStore::with_extent_size(b, 8).unwrap_err(),
+            Error::CorruptMeta
+        );
+        // Opened with a different extent size than the record was written for.
+        assert_eq!(
+            ExtentStore::with_extent_size(s.backend().clone(), 16).unwrap_err(),
+            Error::CorruptMeta
+        );
     }
 }

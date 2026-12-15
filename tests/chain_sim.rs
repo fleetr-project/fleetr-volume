@@ -35,6 +35,12 @@ impl Backend for Disk {
     fn list(&self) -> Vec<ExtentId> {
         self.0.borrow().list()
     }
+    fn read_meta(&self) -> Option<Vec<u8>> {
+        self.0.borrow().read_meta()
+    }
+    fn write_meta(&mut self, bytes: Vec<u8>) {
+        self.0.borrow_mut().write_meta(bytes)
+    }
 }
 
 /// What the client observes, shared by all wrappers (outputs other than `Send`).

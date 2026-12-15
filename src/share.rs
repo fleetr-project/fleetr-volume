@@ -252,7 +252,7 @@ pub struct ShareServer {
 fn error_code(e: &ExtentError) -> u16 {
     match e {
         ExtentError::OutOfRange => code::OUT_OF_RANGE,
-        ExtentError::Corrupt(_) => code::CORRUPT,
+        ExtentError::Corrupt(_) | ExtentError::CorruptMeta => code::CORRUPT,
         ExtentError::InvalidExtentSize => code::INTERNAL,
     }
 }
