@@ -19,6 +19,9 @@
 //! reported size and generation are never ahead of the data. A backend without a record (written
 //! before this record existed) reopens with the derived size, generation 0 and an empty dirty
 //! map, and gets a record on its next write.
+//!
+//! Caveat: because of that ordering, the extents of a crashed write can differ from what the
+//! reopened dirty map and generation report (the bytes are on disk but not recorded as changed).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -165,7 +168,7 @@ fn encode_meta(
 type Meta = (u64, u64, BTreeMap<ExtentId, u64>);
 
 fn decode_meta(raw: &[u8], extent_size: u32) -> Result<Meta, Error> {
-    if raw.len() < 32 || &raw[..4] != META_MAGIC {
+    if raw.len() < 36 || &raw[..4] != META_MAGIC {
         return Err(Error::CorruptMeta);
     }
     let (body, crc) = raw.split_at(raw.len() - 4);
@@ -642,6 +645,25 @@ mod tests {
         let again = reopen(&r).unwrap();
         assert_eq!((again.size(), again.generation()), (16, 1));
         assert_eq!(again.dirty_since(0), vec![ExtentId(0)]);
+    }
+
+    #[test]
+    fn short_meta_with_valid_crc_is_an_error_not_a_panic() {
+        for len in 0..36usize {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"FXM1");
+            raw.extend_from_slice(&8u32.to_le_bytes());
+            raw.resize(len.saturating_sub(4).max(raw.len()), 0);
+            let crc = crc32(&raw);
+            raw.extend_from_slice(&crc.to_le_bytes());
+            let mut b = MemBackend::new();
+            b.write_meta(raw);
+            assert_eq!(
+                ExtentStore::with_extent_size(b, 8).unwrap_err(),
+                Error::CorruptMeta,
+                "len {len}"
+            );
+        }
     }
 
     #[test]
