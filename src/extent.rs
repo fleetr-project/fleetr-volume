@@ -13,15 +13,26 @@
 //! write), followed by a CRC-32 of everything before it. A corrupt or mismatching record is
 //! [`Error::CorruptMeta`] on open, never a silent reset to generation 0.
 //!
-//! Crash-consistency contract: a write stores its extents first and the metadata record last.
-//! A crash in between leaves the extents ahead of the record; reopening yields the metadata of
-//! the previous write (size, generation and dirty map of the last completed write), so the
-//! reported size and generation are never ahead of the data. A backend without a record (written
+//! Crash-consistency contract: a write is three durable steps, in this order:
+//!
+//! 1. **Intent record**: the metadata record is rewritten with the touched extents marked dirty at
+//!    `generation + 1`, while `size` and `generation` keep their previous values.
+//! 2. The extents themselves.
+//! 3. The **final record** with the new `size` and `generation`.
+//!
+//! A crash after step 1 or 2 reopens with the previous `size` and `generation` (they never run
+//! ahead of the data), but `dirty_since(previous_generation)` already lists every extent the
+//! crashed write may have changed. Over-reporting dirtiness is safe (a peer re-copies an extent
+//! whose bytes may be unchanged); under-reporting is not (a peer would believe it is in sync while
+//! the bytes differ). Dirty entries above `generation()` after such a reopen are legitimate and
+//! are overwritten by the next write that touches the same extent. [`ExtentStore::install`]
+//! follows the same three steps with the target generation. A backend without a record (written
 //! before this record existed) reopens with the derived size, generation 0 and an empty dirty
 //! map, and gets a record on its next write.
 //!
-//! Caveat: because of that ordering, the extents of a crashed write can differ from what the
-//! reopened dirty map and generation report (the bytes are on disk but not recorded as changed).
+//! Cost: one extra metadata record write per write; shortcut: not merged with step 3 because the
+//! intent must be durable before the first extent byte changes; revisit with a real on-disk
+//! backend (a single journal append could carry both).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -289,11 +300,16 @@ impl<B: Backend> ExtentStore<B> {
         {
             return Err(Error::Corrupt(*id));
         }
+        // Intent record first: the touched extents are dirty at `generation` before any extent byte
+        // changes, while the durable size and generation stay at their previous values.
+        for (id, _) in &extents {
+            self.dirty.insert(*id, generation);
+        }
+        self.persist_meta();
         for (id, mut payload) in extents {
             let crc = crc32(&payload);
             payload.extend_from_slice(&crc.to_le_bytes());
             self.backend.write(id, payload);
-            self.dirty.insert(id, generation);
         }
         self.generation = generation;
         self.size = self.size.max(size);
@@ -347,13 +363,18 @@ impl<B: Backend> ExtentStore<B> {
             pending.push((id, payload));
             pos += take as u64;
         }
-        self.generation += 1;
+        let next = self.generation + 1;
+        // Intent record first (see the module's crash-consistency contract).
+        for (id, _) in &pending {
+            self.dirty.insert(*id, next);
+        }
+        self.persist_meta();
         for (id, mut payload) in pending {
             let crc = crc32(&payload);
             payload.extend_from_slice(&crc.to_le_bytes());
             self.backend.write(id, payload);
-            self.dirty.insert(id, self.generation);
         }
+        self.generation = next;
         self.size = self.size.max(end);
         self.persist_meta();
         Ok(())
@@ -616,19 +637,144 @@ mod tests {
         assert_eq!(r.dirty_since(4), vec![ExtentId(0)]);
     }
 
+    /// Backend that loses power after `budget` mutating calls (extent or metadata writes): later
+    /// calls are silently dropped, as if the machine died mid-write.
+    #[derive(Clone)]
+    struct PowerCut {
+        inner: MemBackend,
+        budget: usize,
+    }
+
+    impl Backend for PowerCut {
+        fn read(&self, id: ExtentId) -> Option<Vec<u8>> {
+            self.inner.read(id)
+        }
+        fn write(&mut self, id: ExtentId, bytes: Vec<u8>) {
+            if self.budget > 0 {
+                self.budget -= 1;
+                self.inner.write(id, bytes);
+            }
+        }
+        fn list(&self) -> Vec<ExtentId> {
+            self.inner.list()
+        }
+        fn read_meta(&self) -> Option<Vec<u8>> {
+            self.inner.read_meta()
+        }
+        fn write_meta(&mut self, bytes: Vec<u8>) {
+            if self.budget > 0 {
+                self.budget -= 1;
+                self.inner.write_meta(bytes);
+            }
+        }
+    }
+
+    /// Runs `op` on a store prepared by `setup`, cutting power after every possible number of
+    /// backend mutations, and checks the reopened store at each cut point. `touched` are the
+    /// extents `op` changes; `old` and `new` are (generation, size) before and after `op`.
+    fn crash_matrix(
+        setup: impl Fn(&mut ExtentStore<PowerCut>),
+        op: impl Fn(&mut ExtentStore<PowerCut>),
+        touched: &[ExtentId],
+        old: (u64, u64),
+        new: (u64, u64),
+    ) {
+        let mut cut_points = 0;
+        for budget in 0..8 {
+            let backend = PowerCut {
+                inner: MemBackend::new(),
+                budget: usize::MAX,
+            };
+            let mut s = ExtentStore::with_extent_size(backend, 8).unwrap();
+            setup(&mut s);
+            let mut backend = s.backend().clone();
+            backend.budget = budget;
+            let before = backend.inner.clone();
+            let mut s = ExtentStore::with_extent_size(backend, 8).unwrap();
+            op(&mut s);
+            let after = s.backend().inner.clone();
+            let r = ExtentStore::with_extent_size(after.clone(), 8).unwrap();
+            // Never ahead of the data: size and generation are either the old or the new pair.
+            let pair = (r.generation(), r.size());
+            assert!(pair == old || pair == new, "budget {budget}: {pair:?}");
+            for &id in touched {
+                let changed = before.read(id) != after.read(id);
+                if changed || pair == new {
+                    // Whenever the bytes may differ from what a peer synced at `old.0` holds,
+                    // the extent must be reported dirty since that generation.
+                    assert!(
+                        r.dirty_since(old.0).contains(&id),
+                        "budget {budget}: extent {id:?} changed but is not dirty"
+                    );
+                }
+            }
+            if pair == old {
+                cut_points += 1;
+            }
+        }
+        assert!(cut_points >= 2, "the matrix must include mid-write cuts");
+    }
+
     #[test]
-    fn crash_between_data_and_meta_yields_previous_state() {
-        let mut s = store(8);
+    fn crash_after_extent_write_still_reports_overwritten_extent_dirty() {
+        // Overwrite of an already-dirty extent: the PR #13 ordering reopened with
+        // dirty_since(1) == [] although the bytes had changed.
+        crash_matrix(
+            |s| s.write(0, &[1; 8]).unwrap(),
+            |s| s.write(0, &[2; 8]).unwrap(),
+            &[ExtentId(0)],
+            (1, 8),
+            (2, 8),
+        );
+    }
+
+    #[test]
+    fn crash_after_extent_write_still_reports_new_extent_dirty() {
+        crash_matrix(
+            |s| s.write(0, &[1; 8]).unwrap(),
+            |s| s.write(8, &[2; 4]).unwrap(),
+            &[ExtentId(1)],
+            (1, 8),
+            (2, 12),
+        );
+    }
+
+    #[test]
+    fn crash_during_install_still_reports_installed_extents_dirty() {
+        let payload = vec![9; 8];
+        crash_matrix(
+            |s| s.write(0, &[1; 8]).unwrap(),
+            |s| {
+                s.install(5, 16, vec![(ExtentId(0), payload.clone())])
+                    .unwrap()
+            },
+            &[ExtentId(0)],
+            (1, 8),
+            (5, 16),
+        );
+    }
+
+    #[test]
+    fn write_after_a_crashed_write_supersedes_the_intent() {
+        let backend = PowerCut {
+            inner: MemBackend::new(),
+            budget: usize::MAX,
+        };
+        let mut s = ExtentStore::with_extent_size(backend, 8).unwrap();
         s.write(0, &[1; 8]).unwrap();
-        let before = s.backend().clone(); // metadata of the completed write
-        s.write(8, &[2; 4]).unwrap();
-        // Simulate the crash: new extent 1 reached the backend, the metadata did not.
-        let mut crashed = before;
-        crashed.write(ExtentId(1), s.backend().read(ExtentId(1)).unwrap());
-        let r = ExtentStore::with_extent_size(crashed, 8).unwrap();
-        assert_eq!((r.size(), r.generation()), (8, 1));
-        assert_eq!(r.dirty_since(0), vec![ExtentId(0)]);
-        assert_eq!(r.read(0, 8).unwrap(), vec![1; 8]);
+        // Power is cut after the intent record and the extent, before the final record.
+        let mut backend = s.backend().clone();
+        backend.budget = 2;
+        let mut s = ExtentStore::with_extent_size(backend, 8).unwrap();
+        s.write(0, &[2; 8]).unwrap();
+        let mut r = ExtentStore::with_extent_size(s.backend().inner.clone(), 8).unwrap();
+        assert_eq!((r.generation(), r.size()), (1, 8));
+        assert_eq!(r.read(0, 8).unwrap(), vec![2; 8]);
+        assert_eq!(r.dirty_since(1), vec![ExtentId(0)]);
+        r.write(0, &[3; 8]).unwrap();
+        assert_eq!(r.generation(), 2);
+        assert_eq!(r.dirty_since(1), vec![ExtentId(0)]);
+        assert_eq!(reopen(&r).unwrap().read(0, 8).unwrap(), vec![3; 8]);
     }
 
     #[test]
