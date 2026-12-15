@@ -740,6 +740,35 @@ mod tests {
     }
 
     #[test]
+    fn crash_during_multi_extent_write_reports_every_touched_extent_dirty() {
+        crash_matrix(
+            |s| s.write(0, &[1; 16]).unwrap(),
+            |s| s.write(0, &[2; 16]).unwrap(),
+            &[ExtentId(0), ExtentId(1)],
+            (1, 16),
+            (2, 16),
+        );
+    }
+
+    #[test]
+    fn crash_during_multi_extent_install_reports_every_extent_dirty() {
+        crash_matrix(
+            |s| s.write(0, &[1; 8]).unwrap(),
+            |s| {
+                s.install(
+                    5,
+                    16,
+                    vec![(ExtentId(0), vec![9; 8]), (ExtentId(1), vec![9; 8])],
+                )
+                .unwrap()
+            },
+            &[ExtentId(0), ExtentId(1)],
+            (1, 8),
+            (5, 16),
+        );
+    }
+
+    #[test]
     fn crash_during_install_still_reports_installed_extents_dirty() {
         let payload = vec![9; 8];
         crash_matrix(
