@@ -1,0 +1,166 @@
+# Volume integration design
+
+Status: design plus first slice (scrubbing / repair planning / locality hints in
+`src/scrub.rs`), from fleetr-project/fleetr-volume#12. PLAN.md (integration repo) asks for:
+Volume/VolumeClaim as API resources, a node-local extent block store with asynchronous
+per-volume chain replication separate from Raft, ReadWriteMany through our own share
+protocol, and a scheduler locality score. The verification bar is: killing one volume
+replica node keeps the data.
+
+What exists today: `extent.rs` (CRC-protected extents, durable metadata with dirty
+tracking and crash intent records), `chain.rs` (head-to-tail chain replication, epoch
+reconfiguration, catch-up by write resend or extent snapshot), `share.rs` (RWX frame
+codec and server state machine). What this document adds: how a controller drives those
+pieces, and the scrub/repair/locality core in `scrub.rs`. API kinds, scheduler scoring,
+agent attach/mount, and on-disk backends are child Issues (below), not this slice.
+
+## Volume lifecycle
+
+A volume moves through `Provisioning -> Available -> Attached -> Detaching -> Available`,
+with `Deleting -> Deleted` reachable from `Available`, driven by a volume controller
+(fleetr-ctrl child Issue) reconciling Volume/VolumeClaim resources (fleetr-api child
+Issue) against replica reports:
+
+- **Provisioning**: the controller picks replica nodes (placement below), creates an
+  empty chain at epoch 1, and waits until every replica reports generation 0 and healthy.
+  A claim binds to a volume only in `Available`; binding is a CAS on the claim's
+  resourceVersion so two claims never bind one volume.
+- **Available**: data is durable on the chain; no Pod has it mounted. Scrubbing and
+  repair run in this state too — bit rot does not wait for attachment.
+- **Attached**: exactly one Pod (RWO) or several Pods through the share (RWX) may write.
+  Attachment records the Pod identity and a fencing epoch; a second attach of an RWO
+  volume is refused until detach completes or the old Pod's lease expires and fencing
+  increments, so a partitioned old writer cannot write after a new one attaches.
+- **Detaching**: writes are fenced first, then the share/head drains in-flight writes
+  (a write is complete only after the tail ack, as today), then the volume returns to
+  `Available`. Detach never waits for scrub/repair; those continue in `Available`.
+- **Deleting**: only from `Available` with no bound claim. The controller removes the
+  chain (epoch bump so stragglers reject messages), then each node drops its extents,
+  then the resource is deleted. A node that is down keeps orphaned extents until it
+  rejoins and sees the tombstone; deletion is not blocked on it.
+
+## Replica placement and chain membership
+
+Placement is the controller's decision, expressed to replicas as `Input::Reconfigure`
+with a strictly higher epoch (already implemented in `chain.rs`). Rules:
+
+- Desired replica count comes from the Volume spec (default 3, minimum 1; hypothesis:
+  3 is enough for the one-node-loss bar with margin, verify by the kill-one-replica E2E
+  in the controller child Issue).
+- Replicas go on distinct nodes, preferring nodes that already hold a healthy current
+  copy (locality, below) and otherwise the least loaded; anti-affinity beats locality.
+- **Join**: a new replica starts empty (or as a prefix of the chain's history) and
+  catches up from its predecessor via `CatchUp`/`Snapshot` before the epoch that
+  includes it serves writes it must ack. Order matters: add as tail first so reads stay
+  on a caught-up replica until the new tail is current.
+- **Leave/replace**: reconfigure without the node at a higher epoch; survivors resend
+  unacked writes to their new successor (implemented). Replacement is join-then-leave,
+  never leave-then-join, so the replica count never dips below desired during a planned
+  move. Unplanned loss is the same reconfigure driven by node-lease expiry.
+- **Non-prefix joining replica**: today `chain.rs` assumes a joining replica is empty or
+  a prefix of the chain's history; a replica that applied writes the chain never saw
+  (e.g. it was head during a partition) would silently stay divergent. The fix, a child
+  Issue in this repo: before a rejoining replica is included in an epoch, compare its
+  generation and per-extent CRCs (scrub scan) against a current replica. If its
+  generation is ahead of the chain's, or any extent differs at equal generation, it must
+  be wiped and rejoined empty — never merged, because chain replication has a single
+  write order and there is no merge rule for divergent writes. Wiping is safe only after
+  the controller confirms the chain's tail holds every acked write, which the tail-ack
+  rule already guarantees.
+
+## Scrubbing
+
+Every replica continuously re-verifies its stored extents (`scrub::scan_batch`):
+
+- Cadence: the agent/controller drives batches with a byte budget per interval
+  (hypothesis: one full pass per replica per day at 1 MiB extents is cheap enough;
+  verify against real disk throughput once an on-disk backend exists). The cursor makes
+  a pass resumable across restarts and rate-limitable to any budget; a zero budget
+  pauses without losing position.
+- Only stored extents are checked; never-written extents read as zeros and have no bytes
+  to rot. The metadata record is CRC-checked on open already (`Error::CorruptMeta`).
+- On CRC mismatch the extent is reported corrupt in the replica's `ReplicaReport` and
+  is never served: reads already fail with `Error::Corrupt` instead of returning wrong
+  bytes. A corrupt tail must be reconfigured out of the read path (or reads redirected)
+  until repaired — that wiring is a controller child Issue; the planner below is the
+  decision core it will call.
+
+## Repair
+
+`scrub::plan_repairs` turns replica reports into actions; `scrub::apply_repair` executes
+one copy between stores. Triggers: a scrub report with corrupt extents, a replica
+rejoining behind, or an operator request. Safety rules (implemented and tested):
+
+- A corrupt extent is never a repair source, and the source payload is CRC-verified on
+  read, so a source that rots between planning and copying fails the repair and leaves
+  the target unchanged.
+- A source must be at a generation at least as new as the target. Repairing from a
+  stale copy could overwrite newer data, so a lagging healthy replica is not used; the
+  extent is reported `unrepairable` for now and becomes repairable after catch-up.
+  (shortcut: generation is compared per volume, not per extent; per-extent generations
+  exist in the dirty map and can refine this if stale-source deferrals prove common.)
+- Source choice is deterministic (newest generation, lowest node id on ties), so any
+  coordinator recomputing from the same reports plans the same repairs — no split-brain
+  double repair beyond harmless duplicate copies of identical bytes.
+- Rate limiting is the caller's `limit` per plan; excess repairs are counted as
+  `deferred`, never dropped silently, and unrepairable extents are always listed so a
+  human sees data that exists on no healthy replica.
+- Repair installs at the target's own generation and size: it restores bytes without
+  moving the write sequence, so chain ordering and ack accounting are unaffected.
+
+## Locality hints
+
+`scrub::locality_hints` is what this crate exposes to the scheduler: per replica, its
+node, lag behind the newest replica, and health, with a deterministic score (healthy
+current = 100, minus one per write of lag to a floor of 1, corrupt = 0). It is plain
+data with no scheduler dependency; fleetr-sched decides how much the score weighs
+against CPU/memory pressure (child Issue there). A corrupt replica scoring 0 means it
+is never preferred, but a Pod may still be placed there if nothing else fits — the
+volume remains readable from the other replicas through the share.
+
+## RWX share hardening
+
+`share.rs` currently fails the most recently submitted write when the chain redirects,
+because `chain::Output::Redirect` carries no token correlating it to a client request
+(shortcut in `share.rs`). With pipelined clients that can fail the wrong write. The
+child Issue in this repo: add a token to `Redirect` (and audit `WriteFailed`/
+`WriteRejected` for the same correlation), thread it through `ShareServer`, and test
+that a redirect fails exactly the redirected request while earlier/later pipelined
+writes complete. Until then the share is correct only for the feed-output-immediately
+calling pattern documented in `share.rs`.
+
+## Failure semantics
+
+- **One replica node killed**: the chain reconfigures at a higher epoch without it;
+  every acked write is on the tail and therefore on at least one survivor (writes ack
+  only after the tail applies them), reads continue from the new tail, and a replacement
+  replica joins and catches up. This is the PLAN.md verification bar; the controller
+  child Issue must demonstrate it end to end, not just in the simulator.
+- **Bit rot on one replica**: scrub detects it, reads of that extent fail loudly rather
+  than serving wrong bytes, repair copies from a healthy current replica.
+- **Bit rot on all replicas of an extent**: reported `unrepairable`; the volume is
+  degraded and a human decides (restore from backup/snapshot). Never fabricate zeros.
+- **Partition**: epoch fencing rejects stale-epoch messages; a partitioned head cannot
+  ack writes (no tail ack), so no write is ever acked on both sides.
+- **Controller down**: existing chains keep serving; only placement, repair scheduling,
+  and lifecycle transitions pause. Scrubbing continues locally and reports queue up.
+
+## Child issues
+
+Proposed, in dependency order. Cross-repo children are listed for the planner; this
+slice implements none of them.
+
+1. fleetr-volume: wipe-and-rejoin guard for non-prefix replicas (generation/CRC
+   comparison before inclusion in an epoch). Depends on: this Issue.
+2. fleetr-volume: correlate `chain::Output::Redirect` with a request token and fix
+   pipelined share writes. Depends on: none.
+3. fleetr-api: Volume/VolumeClaim kinds, validation, claim binding CAS. Depends on: none.
+4. fleetr-ctrl: volume controller — lifecycle, placement, join/leave/replace,
+   scrub-report intake, repair scheduling with rate limits, kill-one-replica E2E.
+   Depends on: 1, 3.
+5. fleetr-sched: fold locality hint scores into Pod scoring. Depends on: this Issue
+   (hint types), 4 (reports reach the scheduler).
+6. fleetr-agent: on-disk extent backend, attach/mount, scrub batch driving with a byte
+   budget, replica report publication. Depends on: 3, 4.
+7. fleetr (integration): wire volume controller + agent + share into the binary;
+   examples/shop.k on a real volume. Depends on: 4, 6.

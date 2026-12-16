@@ -137,7 +137,9 @@ pub enum Output {
     },
     /// Applying a replicated write or snapshot failed locally; this replica stops making
     /// progress until an operator replaces it.
-    // shortcut: no automatic replica repair; revisit with the RWX share / scrubbing Issues.
+    // shortcut: no automatic replica repair is wired into the replica yet; the scrub/repair
+    // planner lives in crate::scrub (docs/volume-integration.md), revisit when the volume
+    // controller drives it.
     Fault {
         error: Error,
     },
