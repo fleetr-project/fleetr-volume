@@ -58,6 +58,12 @@ pub enum Error {
     CorruptMeta,
     /// The configured extent size is zero.
     InvalidExtentSize,
+    /// A replica's state is not a prefix of the chain's history: it applied writes the
+    /// chain never saw, so it must be wiped and rejoined empty, never merged.
+    Diverged,
+    /// A joining replica has not yet been verified against its predecessor, so it does
+    /// not serve reads or writes as a member yet.
+    Unverified,
     /// `offset + len` does not fit in a `u64`.
     OutOfRange,
 }
@@ -68,6 +74,8 @@ impl fmt::Display for Error {
             Error::Corrupt(id) => write!(f, "extent {} is corrupt", id.0),
             Error::CorruptMeta => write!(f, "volume metadata record is corrupt"),
             Error::InvalidExtentSize => write!(f, "extent size must be non-zero"),
+            Error::Diverged => write!(f, "replica state diverged from the chain history"),
+            Error::Unverified => write!(f, "replica join has not been verified yet"),
             Error::OutOfRange => write!(f, "offset + length overflows u64"),
         }
     }

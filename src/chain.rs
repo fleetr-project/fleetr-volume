@@ -15,10 +15,25 @@
 //! predecessor resends writes if it still has them and otherwise ships the extents returned by
 //! `dirty_since` ([`Message::Snapshot`]).
 //!
+//! Join verification: a replica that gains a predecessor through [`Input::Reconfigure`] (or is
+//! created with a non-empty store and a predecessor, as after a crash) does not serve reads,
+//! ack, or forward pending writes until its predecessor verifies it. Its [`Message::CatchUp`]
+//! carries a [`JoinReport`] (generation, size, per-extent CRCs); the predecessor checks it with
+//! [`verify_join`] and answers [`Message::Verified`] plus any snapshot needed, or
+//! [`Message::Diverged`] when the replica holds writes the chain never saw. A diverged replica
+//! faults ([`Output::Fault`] with [`Error::Diverged`]) and serves nothing as a member until an
+//! operator wipes it and rejoins it empty; divergent writes are never merged, because chain
+//! replication has a single write order. The head has no predecessor and is the root of this
+//! trust: a caller promoting a replica to head must verify it against the current tail's report
+//! first (see [`verify_join`]). A reconfigure must likewise not move a replica behind one that
+//! has applied fewer writes: ahead of its predecessor, it faults as diverged, losing at most
+//! writes that were never tail-acked.
+//!
 //! The state machine never touches sockets, files or clocks: the caller feeds [`Input`]s,
 //! delivers the returned [`Output::Send`]s, and calls [`Input::Tick`] to drive retransmission.
 
 use crate::extent::{Backend, Error, ExtentId, ExtentStore};
+use crate::scrub::{join_report, verify_join, JoinReport};
 use std::collections::BTreeMap;
 
 /// Identifier of a replica node.
@@ -72,8 +87,15 @@ pub enum Message {
     },
     /// Successor -> predecessor: the tail has applied every write up to and including `seq`.
     Ack { epoch: u64, seq: u64 },
-    /// Successor -> predecessor: "my generation is `generation`; bring me up to date".
-    CatchUp { epoch: u64, generation: u64 },
+    /// Successor -> predecessor: "here is my state; verify me and bring me up to date".
+    CatchUp { epoch: u64, report: JoinReport },
+    /// Predecessor -> successor: the successor's state is a prefix of the chain history
+    /// up to `generation`; it may serve as a member once its store reaches `generation`
+    /// (a snapshot for the gap may still be in flight).
+    Verified { epoch: u64, generation: u64 },
+    /// Predecessor -> successor: the successor's state diverged from the chain history
+    /// (the predecessor is at `generation`); it must fault and be wiped before rejoining.
+    Diverged { epoch: u64, generation: u64 },
     /// Predecessor -> successor: whole extents changed since the requester's generation.
     Snapshot {
         epoch: u64,
@@ -138,8 +160,10 @@ pub enum Output {
         epoch: u64,
         current: u64,
     },
-    /// Applying a replicated write or snapshot failed locally; this replica stops making
-    /// progress until an operator replaces it.
+    /// Applying a replicated write or snapshot failed locally, or this replica was found
+    /// diverged from the chain history ([`Error::Diverged`]); it stops making progress
+    /// until an operator replaces it (a diverged replica must be wiped and rejoined
+    /// empty, and serves no reads or writes as a member meanwhile).
     // shortcut: no automatic replica repair is wired into the replica yet; the scrub/repair
     // planner lives in crate::scrub (docs/volume-integration.md), revisit when the volume
     // controller drives it.
@@ -167,15 +191,33 @@ pub struct Replica<B: Backend> {
     acked: u64,
     /// A gap-triggered `CatchUp` was sent since the last `Tick`; bounds the retry to one per tick.
     catch_up_sent: bool,
+    /// Found diverged from the chain history: terminal until wiped and recreated.
+    faulted: bool,
+    /// Has a predecessor but has not been verified by it yet: serves no reads, acks
+    /// nothing, and forwards no pending writes.
+    verifying: bool,
+    /// The store was empty when verification started, so forwarded chain writes applied
+    /// in sequence order reconstruct the history exactly and may be applied before the
+    /// `Verified` reply lands. A non-empty unverified store must wait for the snapshot,
+    /// because a forwarded partial write would merge into possibly divergent bytes.
+    joining_empty: bool,
+    /// Generation the predecessor verified us up to; verification completes once the
+    /// store reaches it (the snapshot may arrive after the `Verified` reply).
+    verified_generation: Option<u64>,
 }
 
 impl<B: Backend> Replica<B> {
     /// Creates a replica. `chain` may not contain `id` yet: such a replica is a standby that
-    /// joins when a [`Input::Reconfigure`] adds it.
-    // shortcut: a joining replica must be empty or a prefix of the chain's history; a replica
-    // that applied writes the chain never saw would be silently kept divergent. Revisit with
-    // scrubbing (compare extent CRCs) when replicas can rejoin after a crash.
+    /// joins when a [`Input::Reconfigure`] adds it. A replica created with a non-empty
+    /// store and a predecessor (the crash-recovery case) starts unverified and must be
+    /// verified by its predecessor before it serves as a member; drive [`Input::Tick`] to
+    /// make it ask. An empty store is a fresh replica and starts verified, so a caller
+    /// recovering a wiped replica into a chain with data must join it through
+    /// [`Input::Reconfigure`] instead of placing it directly.
     pub fn new(id: NodeId, chain: Chain, store: ExtentStore<B>) -> Self {
+        let non_empty =
+            store.generation() > 0 || store.size() > 0 || !store.backend().list().is_empty();
+        let verifying = non_empty && chain.predecessor(id).is_some();
         Self {
             id,
             chain,
@@ -183,7 +225,23 @@ impl<B: Backend> Replica<B> {
             pending: BTreeMap::new(),
             acked: 0,
             catch_up_sent: false,
+            faulted: false,
+            verifying,
+            joining_empty: false,
+            verified_generation: None,
         }
+    }
+
+    /// True once this replica was found diverged from the chain history. It then serves
+    /// nothing as a member; wipe its store and create a fresh replica to rejoin.
+    pub fn is_faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// True while this replica waits for its predecessor to verify its join; it serves
+    /// no reads as a member meanwhile. Drive [`Input::Tick`] to make it re-ask.
+    pub fn is_verifying(&self) -> bool {
+        self.verifying
     }
 
     pub fn id(&self) -> NodeId {
@@ -237,7 +295,11 @@ impl<B: Backend> Replica<B> {
                 data,
             } => self.client_write(token, offset, data, &mut out),
             Input::Read { offset, len } => {
-                if self.is_tail() {
+                if self.is_tail() && self.faulted {
+                    out.push(Output::ReadDone(Err(Error::Diverged)));
+                } else if self.is_tail() && self.verifying {
+                    out.push(Output::ReadDone(Err(Error::Unverified)));
+                } else if self.is_tail() {
                     out.push(Output::ReadDone(self.store.read(offset, len)));
                 } else {
                     out.push(Output::Redirect {
@@ -250,7 +312,19 @@ impl<B: Backend> Replica<B> {
             Input::Reconfigure(chain) => self.reconfigure(chain, &mut out),
             Input::Tick => {
                 self.catch_up_sent = false;
-                self.resend_pending(0, &mut out);
+                if self.faulted {
+                    // Terminal: nothing to resend or re-ask until wiped and recreated.
+                } else if self.verifying {
+                    // Re-ask the predecessor to verify us (the first CatchUp, the
+                    // snapshot, or the Verified reply may have been lost), and hold
+                    // pending writes back until verification completes.
+                    if let Some(prev) = self.chain.predecessor(self.id) {
+                        let msg = self.catch_up_msg();
+                        out.push(self.send(prev, msg));
+                    }
+                } else {
+                    self.resend_pending(0, &mut out);
+                }
             }
         }
         out
@@ -261,6 +335,20 @@ impl<B: Backend> Replica<B> {
             out.push(Output::Redirect {
                 to: self.chain.head(),
                 token: Some(token),
+            });
+            return;
+        }
+        if self.faulted {
+            out.push(Output::WriteFailed {
+                token,
+                error: Error::Diverged,
+            });
+            return;
+        }
+        if self.verifying {
+            out.push(Output::WriteFailed {
+                token,
+                error: Error::Unverified,
             });
             return;
         }
@@ -301,9 +389,62 @@ impl<B: Backend> Replica<B> {
         });
     }
 
+    fn catch_up_msg(&self) -> Message {
+        // shortcut: the report lists every stored extent's CRC, so a CatchUp is
+        // O(extents); revisit with a digest tree or a batched scrub report if volumes
+        // grow large enough for that to matter.
+        Message::CatchUp {
+            epoch: self.chain.epoch,
+            report: join_report(self.id, &self.store),
+        }
+    }
+
+    /// Completes verification once the store has reached the verified generation.
+    /// `announce` is set when completion comes from the `Verified` reply itself, so the
+    /// predecessor and successor learn we are a member now; snapshot/forward completion
+    /// already acks or forwards on its own path.
+    fn clear_verification_if_reached(&mut self, announce: bool, out: &mut Vec<Output>) {
+        if !self.verifying {
+            return;
+        }
+        let Some(verified) = self.verified_generation else {
+            return;
+        };
+        if self.store.generation() < verified {
+            return;
+        }
+        self.verifying = false;
+        self.joining_empty = false;
+        self.verified_generation = None;
+        if self.is_tail() {
+            let generation = self.store.generation();
+            self.complete_up_to(generation, out);
+            self.acked = generation;
+            if announce {
+                if let Some(prev) = self.chain.predecessor(self.id) {
+                    out.push(self.send(
+                        prev,
+                        Message::Ack {
+                            epoch: self.chain.epoch,
+                            seq: generation,
+                        },
+                    ));
+                }
+            }
+        } else if announce {
+            self.resend_pending(0, out);
+        }
+    }
+
     fn recv(&mut self, from: NodeId, msg: Message, out: &mut Vec<Output>) {
+        if self.faulted {
+            return;
+        }
         let (epoch, from_pred) = match &msg {
-            Message::Forward { epoch, .. } | Message::Snapshot { epoch, .. } => (*epoch, true),
+            Message::Forward { epoch, .. }
+            | Message::Snapshot { epoch, .. }
+            | Message::Verified { epoch, .. }
+            | Message::Diverged { epoch, .. } => (*epoch, true),
             Message::Ack { epoch, .. } | Message::CatchUp { epoch, .. } => (*epoch, false),
         };
         let expected = if from_pred {
@@ -320,7 +461,26 @@ impl<B: Backend> Replica<B> {
                 seq, offset, data, ..
             } => self.on_forward(from, seq, offset, data, out),
             Message::Ack { seq, .. } => self.on_ack(seq, out),
-            Message::CatchUp { generation, .. } => self.on_catch_up(from, generation, out),
+            Message::CatchUp { report, .. } => self.on_catch_up(from, report, out),
+            Message::Verified { generation, .. } => {
+                if self.verifying {
+                    self.verified_generation = Some(
+                        self.verified_generation
+                            .map_or(generation, |v| v.max(generation)),
+                    );
+                    self.clear_verification_if_reached(true, out);
+                }
+            }
+            Message::Diverged { .. } => {
+                self.faulted = true;
+                self.verifying = false;
+                self.joining_empty = false;
+                self.verified_generation = None;
+                self.pending.clear();
+                out.push(Output::Fault {
+                    error: Error::Diverged,
+                });
+            }
             Message::Snapshot {
                 generation,
                 acked,
@@ -341,13 +501,26 @@ impl<B: Backend> Replica<B> {
     ) {
         let generation = self.store.generation();
         let epoch = self.chain.epoch;
+        if self.verifying && !self.joining_empty {
+            // Do not merge a forwarded partial write into a store that has not been
+            // verified yet: the snapshot that completes verification replaces whole
+            // extents, and the predecessor resends anything dropped here (its pending
+            // map holds unacked writes, and our Tick re-asks for catch-up).
+            if !self.catch_up_sent {
+                self.catch_up_sent = true;
+                let msg = self.catch_up_msg();
+                out.push(self.send(from, msg));
+            }
+            return;
+        }
         if seq > generation + 1 {
             // A gap: a lost or reordered message, or a lost `CatchUp`/`Snapshot`. Drop it and ask
             // the sender to catch us up, at most once per Tick so a burst of gap forwards cannot
             // trigger a burst of snapshots. The next Tick re-arms the request if it was lost.
             if !self.catch_up_sent {
                 self.catch_up_sent = true;
-                out.push(self.send(from, Message::CatchUp { epoch, generation }));
+                let msg = self.catch_up_msg();
+                out.push(self.send(from, msg));
             }
             return;
         }
@@ -402,6 +575,7 @@ impl<B: Backend> Replica<B> {
                 self.pending.insert(seq, p);
             }
         }
+        self.clear_verification_if_reached(false, out);
     }
 
     /// Drops pending writes up to `seq`; the head reports them as complete.
@@ -444,19 +618,52 @@ impl<B: Backend> Replica<B> {
         }
     }
 
-    fn on_catch_up(&mut self, from: NodeId, theirs: u64, out: &mut Vec<Output>) {
-        let ours = self.store.generation();
-        if theirs > ours {
-            // The requester is ahead of us: divergent history, nothing safe to send.
+    fn on_catch_up(&mut self, from: NodeId, report: JoinReport, out: &mut Vec<Output>) {
+        if self.verifying {
+            // Our own state is not verified yet, so we cannot vouch for a successor.
+            // Drop the request; the successor re-asks on its Tick.
+            return;
+        }
+        if report.node != from {
             self.reject(self.chain.epoch, out);
             return;
         }
-        let covered = (theirs + 1..=ours).all(|s| self.pending.contains_key(&s));
-        if !covered {
+        let ours = self.store.generation();
+        let theirs = report.generation;
+        let reference = join_report(self.id, &self.store);
+        let dirty = self.store.dirty_since(theirs);
+        match verify_join(&report, &reference, &dirty) {
+            Ok(()) => {}
+            Err(Error::Diverged) => {
+                // The requester holds writes this chain never saw (or is ahead of it):
+                // tell it to fault instead of silently keeping it divergent. Send no
+                // snapshot and resend nothing, so its writes are never adopted.
+                out.push(self.send(
+                    from,
+                    Message::Diverged {
+                        epoch: self.chain.epoch,
+                        generation: ours,
+                    },
+                ));
+                return;
+            }
+            Err(error) => {
+                // Our own store cannot vouch for the requester (e.g. a corrupt extent).
+                out.push(Output::Fault { error });
+                return;
+            }
+        }
+        let covered = (theirs + 1..=ours).all(|seq| self.pending.contains_key(&seq));
+        // Extents changed since the requester's generation were exempt from the CRC
+        // comparison, so they must be replaced wholesale by a snapshot, not merged into
+        // by forwarded partial writes -- unless the requester is empty, in which case
+        // applying the forwarded writes in sequence order reconstructs them exactly.
+        let requester_empty = theirs == 0 && report.size == 0 && report.extents.is_empty();
+        if !covered || (!dirty.is_empty() && !requester_empty) {
             let mut extents = Vec::new();
-            for id in self.store.dirty_since(theirs) {
-                match self.store.read_extent(id) {
-                    Ok(payload) => extents.push((id, payload)),
+            for id in &dirty {
+                match self.store.read_extent(*id) {
+                    Ok(payload) => extents.push((*id, payload)),
                     Err(error) => {
                         out.push(Output::Fault { error });
                         return;
@@ -474,6 +681,13 @@ impl<B: Backend> Replica<B> {
                 },
             ));
         }
+        out.push(self.send(
+            from,
+            Message::Verified {
+                epoch: self.chain.epoch,
+                generation: ours,
+            },
+        ));
         self.resend_pending(theirs, out);
     }
 
@@ -506,9 +720,14 @@ impl<B: Backend> Replica<B> {
         }
         // A non-tail replica learns the snapshot's own unacked writes through the sender's
         // resend, which reaches `on_forward` as duplicates and is forwarded onwards.
+        self.clear_verification_if_reached(false, out);
     }
 
     fn reconfigure(&mut self, chain: Chain, out: &mut Vec<Output>) {
+        if self.faulted {
+            // Terminal until wiped and recreated; a new epoch does not clear divergence.
+            return;
+        }
         if chain.epoch <= self.chain.epoch {
             self.reject(chain.epoch, out);
             return;
@@ -516,33 +735,33 @@ impl<B: Backend> Replica<B> {
         self.chain = chain;
         if self.chain.position(self.id).is_none() {
             self.pending.clear();
+            self.verifying = false;
+            self.joining_empty = false;
+            self.verified_generation = None;
             return;
         }
-        if self.is_tail() {
-            // Everything this replica applied is now, by definition, applied by the tail.
-            let generation = self.store.generation();
-            self.complete_up_to(generation, out);
-            self.acked = generation;
-            if let Some(prev) = self.chain.predecessor(self.id) {
-                out.push(self.send(
-                    prev,
-                    Message::Ack {
-                        epoch: self.chain.epoch,
-                        seq: generation,
-                    },
-                ));
+        // With a predecessor we must be (re)verified by it before serving as a member:
+        // hold reads, acks and pending forwards until it answers. The head (including a
+        // single-node chain) has no predecessor to verify it and serves immediately.
+        self.verifying = self.chain.predecessor(self.id).is_some();
+        self.joining_empty = self.verifying
+            && self.store.generation() == 0
+            && self.store.size() == 0
+            && self.store.backend().list().is_empty();
+        self.verified_generation = None;
+        if !self.verifying {
+            if self.is_tail() {
+                // Everything this replica applied is now, by definition, applied by the tail.
+                let generation = self.store.generation();
+                self.complete_up_to(generation, out);
+                self.acked = generation;
+            } else {
+                self.resend_pending(0, out);
             }
-        } else {
-            self.resend_pending(0, out);
         }
         if let Some(prev) = self.chain.predecessor(self.id) {
-            out.push(self.send(
-                prev,
-                Message::CatchUp {
-                    epoch: self.chain.epoch,
-                    generation: self.store.generation(),
-                },
-            ));
+            let msg = self.catch_up_msg();
+            out.push(self.send(prev, msg));
         }
     }
 }
@@ -656,7 +875,16 @@ mod tests {
             for _ in 0..2000 {
                 self.pump(10_000);
                 if self.replicas[&n(head)].pending_len() == 0 && self.queue.is_empty() {
-                    return;
+                    // A verifying replica whose snapshot was dropped has nothing in
+                    // flight; one Tick round makes it re-ask. If that produces no
+                    // traffic, the cluster really is settled.
+                    for id in self.alive.clone() {
+                        self.apply(id, Input::Tick);
+                    }
+                    if self.queue.is_empty() {
+                        return;
+                    }
+                    continue;
                 }
                 for id in self.alive.clone() {
                     self.apply(id, Input::Tick);
@@ -1117,6 +1345,158 @@ mod tests {
     }
 
     #[test]
+    fn divergent_joining_replica_is_faulted_and_serves_no_reads() {
+        // Chain [1, 2] with one acked write.
+        let chain = Chain::new(vec![n(1), n(2)], 1);
+        let mut r1 = replica(1, &chain);
+        let mut r2 = replica(2, &chain);
+        let outs = r1.step(Input::ClientWrite {
+            token: 1,
+            offset: 0,
+            data: vec![1; 8],
+        });
+        let Output::Send { msg, .. } = outs.into_iter().next().unwrap() else {
+            panic!("head must forward");
+        };
+        let outs = r2.step(Input::Recv { from: n(1), msg });
+        let Output::Send { msg, .. } = outs.into_iter().next().unwrap() else {
+            panic!("tail must ack");
+        };
+        let outs = r1.step(Input::Recv { from: n(2), msg });
+        assert!(matches!(outs[0], Output::WriteComplete { .. }));
+
+        // Replica 3 applied a write the chain never saw (e.g. as a partitioned head).
+        let mut store = ExtentStore::with_extent_size(MemBackend::new(), ES).unwrap();
+        store.write(16, &[0xDD; 8]).unwrap();
+        let mut r3 = Replica::new(n(3), Chain::new(vec![], 0), store);
+
+        // It joins as the new tail. Until verified it serves no reads.
+        let joined = Chain::new(vec![n(1), n(2), n(3)], 2);
+        r1.step(Input::Reconfigure(joined.clone()));
+        let outs2 = r2.step(Input::Reconfigure(joined.clone()));
+        let outs3 = r3.step(Input::Reconfigure(joined));
+        assert!(r3.is_verifying());
+        assert_eq!(
+            r3.step(Input::Read { offset: 0, len: 8 }),
+            vec![Output::ReadDone(Err(Error::Unverified))]
+        );
+
+        // Node 2 is verified by the head first, so it can vouch for (or reject) node 3.
+        let Output::Send { msg, .. } = outs2.into_iter().next().unwrap() else {
+            panic!("middle must ask the head to verify it");
+        };
+        let outs = r1.step(Input::Recv { from: n(2), msg });
+        for o in outs {
+            if let Output::Send { msg, .. } = o {
+                r2.step(Input::Recv { from: n(1), msg });
+            }
+        }
+        assert!(!r2.is_verifying());
+
+        // Node 2 detects the divergence: it sends Diverged, no snapshot, no resend, so
+        // the divergent write is never adopted by the chain.
+        let Output::Send { msg, .. } = outs3.into_iter().next().unwrap() else {
+            panic!("joining tail must ask its predecessor to verify it");
+        };
+        let outs = r2.step(Input::Recv { from: n(3), msg });
+        assert_eq!(outs.len(), 1, "only the Diverged verdict: {outs:?}");
+        let Output::Send {
+            to,
+            msg: msg @ Message::Diverged { .. },
+        } = outs.into_iter().next().unwrap()
+        else {
+            panic!("predecessor must send Diverged");
+        };
+        assert_eq!(to, n(3));
+
+        // Node 3 faults and serves nothing as a member afterwards.
+        let outs = r3.step(Input::Recv { from: n(2), msg });
+        assert_eq!(
+            outs,
+            vec![Output::Fault {
+                error: Error::Diverged
+            }]
+        );
+        assert!(r3.is_faulted());
+        assert_eq!(
+            r3.step(Input::Read { offset: 16, len: 8 }),
+            vec![Output::ReadDone(Err(Error::Diverged))],
+            "divergent bytes must not be served"
+        );
+        assert!(r3.step(Input::Tick).is_empty());
+        assert!(r3
+            .step(Input::Recv {
+                from: n(2),
+                msg: Message::Forward {
+                    epoch: 2,
+                    seq: 2,
+                    offset: 0,
+                    data: vec![9; 8],
+                },
+            })
+            .is_empty());
+        // The chain's own state is untouched by the divergent write.
+        assert_eq!(r2.store().read(0, 8).unwrap(), vec![1; 8]);
+        assert_eq!(r2.store().generation(), 1);
+    }
+
+    #[test]
+    fn prefix_replica_joins_catches_up_and_then_serves_reads() {
+        let mut c = Cluster::new(&[1, 2], 11, 0);
+        for i in 0..3u64 {
+            c.apply(
+                n(1),
+                Input::ClientWrite {
+                    token: i,
+                    offset: i * 8,
+                    data: vec![i as u8 + 1; 8],
+                },
+            );
+        }
+        c.settle(1);
+        // Replica 3 holds an exact prefix: a copy of the tail at generation 3.
+        let backend = c.replicas[&n(2)].store().backend().clone();
+        let store = ExtentStore::with_extent_size(backend, ES).unwrap();
+        c.replicas
+            .insert(n(3), Replica::new(n(3), Chain::new(vec![], 0), store));
+        c.alive.push(n(3));
+        // The chain advances past the prefix, partially overwriting an extent the
+        // prefix already holds: catch-up must replace that extent wholesale.
+        c.apply(
+            n(1),
+            Input::ClientWrite {
+                token: 3,
+                offset: 4,
+                data: vec![0xEE; 4],
+            },
+        );
+        c.settle(1);
+        c.reconfigure(&[1, 2, 3], 2);
+        // Before verification completes the new tail serves no reads.
+        let outs = c
+            .replicas
+            .get_mut(&n(3))
+            .unwrap()
+            .step(Input::Read { offset: 0, len: 8 });
+        assert_eq!(outs, vec![Output::ReadDone(Err(Error::Unverified))]);
+        c.settle(1);
+        assert!(!c.replicas[&n(3)].is_verifying());
+        assert!(!c.replicas[&n(3)].is_faulted());
+        assert_eq!(c.contents(3), c.contents(1));
+        assert_eq!(c.replicas[&n(3)].store().generation(), 4);
+        // And it serves reads as the tail now.
+        let size = c.replicas[&n(3)].store().size() as usize;
+        let read = c.apply(
+            n(3),
+            Input::Read {
+                offset: 0,
+                len: size,
+            },
+        );
+        assert_eq!(read, vec![Output::ReadDone(Ok(c.contents(1)))]);
+    }
+
+    #[test]
     fn gap_forward_requests_catch_up_once_per_tick() {
         let chain = Chain::new(vec![n(1), n(2)], 1);
         let mut r = replica(2, &chain);
@@ -1151,7 +1531,7 @@ mod tests {
         assert_eq!(catch_ups(&outs), 1);
         assert!(outs.iter().any(|o| matches!(
             o,
-            Output::Send { to, msg: Message::CatchUp { generation: 0, epoch: 1 } } if *to == n(1)
+            Output::Send { to, msg: Message::CatchUp { epoch: 1, report } } if *to == n(1) && report.generation == 0
         )));
     }
 }

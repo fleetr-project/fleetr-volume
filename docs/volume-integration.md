@@ -57,16 +57,20 @@ with a strictly higher epoch (already implemented in `chain.rs`). Rules:
   unacked writes to their new successor (implemented). Replacement is join-then-leave,
   never leave-then-join, so the replica count never dips below desired during a planned
   move. Unplanned loss is the same reconfigure driven by node-lease expiry.
-- **Non-prefix joining replica**: today `chain.rs` assumes a joining replica is empty or
-  a prefix of the chain's history; a replica that applied writes the chain never saw
-  (e.g. it was head during a partition) would silently stay divergent. The fix, a child
-  Issue in this repo: before a rejoining replica is included in an epoch, compare its
-  generation and per-extent CRCs (scrub scan) against a current replica. If its
-  generation is ahead of the chain's, or any extent differs at equal generation, it must
-  be wiped and rejoined empty — never merged, because chain replication has a single
-  write order and there is no merge rule for divergent writes. Wiping is safe only after
-  the controller confirms the chain's tail holds every acked write, which the tail-ack
-  rule already guarantees.
+- **Non-prefix joining replica**: implemented in `chain.rs` / `scrub.rs`
+  (fleetr-project/fleetr-volume#19). A replica that gains a predecessor through a
+  reconfigure (or recovers with a non-empty store) serves no reads, acks nothing, and
+  forwards no pending writes until its predecessor verifies the `JoinReport` in its
+  `CatchUp` (generation, size, per-extent CRCs) with `scrub::verify_join`: extents the
+  chain changed after the candidate's generation are exempt only because the catch-up
+  snapshot replaces them wholesale. A candidate ahead of the chain, or with a differing
+  or corrupt non-exempt extent, is told `Diverged`, faults with `Error::Diverged`, and
+  serves nothing as a member; it must be wiped and rejoined empty — never merged,
+  because chain replication has a single write order and there is no merge rule for
+  divergent writes. Wiping is safe only after the controller confirms the chain's tail
+  holds every acked write, which the tail-ack rule already guarantees. The head has no
+  predecessor to verify it in-band, so before promoting a replica to head the
+  controller must run `verify_join` itself against the current tail's report.
 
 ## Scrubbing
 
@@ -147,17 +151,16 @@ completes. `WriteFailed` and `WriteRejected` already carry their write's token.
 Proposed, in dependency order. Cross-repo children are listed for the planner; this
 slice implements none of them.
 
-1. fleetr-volume: wipe-and-rejoin guard for non-prefix replicas (generation/CRC
-   comparison before inclusion in an epoch). Depends on: this Issue.
-2. fleetr-volume: correlate `chain::Output::Redirect` with a request token and fix
+1. fleetr-volume: correlate `chain::Output::Redirect` with a request token and fix
    pipelined share writes. Depends on: none.
-3. fleetr-api: Volume/VolumeClaim kinds, validation, claim binding CAS. Depends on: none.
-4. fleetr-ctrl: volume controller — lifecycle, placement, join/leave/replace,
+2. fleetr-api: Volume/VolumeClaim kinds, validation, claim binding CAS. Depends on: none.
+3. fleetr-ctrl: volume controller — lifecycle, placement, join/leave/replace,
    scrub-report intake, repair scheduling with rate limits, kill-one-replica E2E.
-   Depends on: 1, 3.
-5. fleetr-sched: fold locality hint scores into Pod scoring. Depends on: this Issue
-   (hint types), 4 (reports reach the scheduler).
-6. fleetr-agent: on-disk extent backend, attach/mount, scrub batch driving with a byte
-   budget, replica report publication. Depends on: 3, 4.
-7. fleetr (integration): wire volume controller + agent + share into the binary;
-   examples/shop.k on a real volume. Depends on: 4, 6.
+   Depends on: 2. (The wipe-and-rejoin guard it relies on is implemented, see
+   "Non-prefix joining replica" above.)
+4. fleetr-sched: fold locality hint scores into Pod scoring. Depends on: this Issue
+   (hint types), 3 (reports reach the scheduler).
+5. fleetr-agent: on-disk extent backend, attach/mount, scrub batch driving with a byte
+   budget, replica report publication. Depends on: 2, 3.
+6. fleetr (integration): wire volume controller + agent + share into the binary;
+   examples/shop.k on a real volume. Depends on: 3, 5.
