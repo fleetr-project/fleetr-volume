@@ -3,8 +3,10 @@
 //! Scrubbing re-verifies the CRC of every stored extent so bit rot is found by a background
 //! pass instead of by a client read. [`scan_batch`] checks a bounded slice of a replica's
 //! extents per call (the caller owns cadence and I/O scheduling); each replica reports a
-//! [`ReplicaReport`], and [`plan_repairs`] turns a set of reports into a deterministic,
-//! rate-limited list of [`Repair`] actions plus the extents nobody can repair.
+//! [`ReplicaReport`], [`plan_repairs`] turns a set of reports into a deterministic,
+//! rate-limited list of [`Repair`] actions plus the extents nobody can repair, and
+//! [`drive_repairs`] executes a plan: it fetches each chosen source extent through a
+//! caller-supplied transport and installs it into the target store.
 //!
 //! Repair safety rules, in order:
 //! * a corrupt extent is never served and never used as a repair source;
@@ -218,6 +220,89 @@ pub fn plan_repairs(reports: &[ReplicaReport], limit: usize) -> RepairPlan {
         }
     }
     plan
+}
+
+/// The outcome of [`drive_repairs`]: every corrupt extent in the reports is accounted
+/// for as repaired, unrepairable, failed, or deferred; none is silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepairOutcome {
+    /// Repairs fetched and installed into their target store.
+    pub repaired: Vec<Repair>,
+    /// Corrupt extents with no eligible source (see [`RepairPlan::unrepairable`]), plus
+    /// planned repairs whose target store was not supplied to the driver.
+    pub unrepairable: Vec<(NodeId, ExtentId)>,
+    /// Planned repairs that were attempted but failed (fetch error, or a payload the
+    /// target store rejected); the target extent is unchanged and still corrupt.
+    pub failed: Vec<(Repair, Error)>,
+    /// Repairs not attempted in this call: those beyond the rate limit, and those whose
+    /// target store has advanced past the chosen source's reported generation since the
+    /// reports were taken, so applying them could overwrite newer data with a stale
+    /// copy. Re-plan from fresh reports to get them.
+    pub deferred: usize,
+}
+
+/// Sans-IO repair driver: plans with [`plan_repairs`] (at most `limit` repairs, so the
+/// planner's rate limit and safety rules apply unchanged), fetches each chosen source
+/// extent through `fetch`, and installs it into the target's store in `stores` at the
+/// target's own generation and size, the same install path as [`apply_repair`], so
+/// repair never moves a target's write sequence.
+///
+/// `fetch(source, extent)` is the caller's transport: it must return the source's
+/// verified payload for that extent (for example `ExtentStore::read_extent` on the
+/// source, locally or over the network), or an [`Error`] if it cannot. A fetch error or
+/// a payload the target rejects (wrong length) is reported in
+/// [`RepairOutcome::failed`] and leaves the target unchanged; the remaining repairs
+/// still run. A planned repair whose target is absent from `stores` is reported
+/// unrepairable for this call rather than dropped.
+///
+/// Staleness is re-checked at apply time, not only at plan time: if a target store's
+/// generation has moved past the chosen source's reported generation since the reports
+/// were taken, that repair is deferred instead of applied, so a stale copy can never
+/// overwrite newer data.
+pub fn drive_repairs<B: Backend, F>(
+    reports: &[ReplicaReport],
+    limit: usize,
+    stores: &mut BTreeMap<NodeId, ExtentStore<B>>,
+    mut fetch: F,
+) -> RepairOutcome
+where
+    F: FnMut(NodeId, ExtentId) -> Result<Vec<u8>, Error>,
+{
+    let plan = plan_repairs(reports, limit);
+    let generations: BTreeMap<NodeId, u64> =
+        reports.iter().map(|r| (r.node, r.generation)).collect();
+    let mut outcome = RepairOutcome {
+        unrepairable: plan.unrepairable,
+        deferred: plan.deferred,
+        ..RepairOutcome::default()
+    };
+    for repair in plan.repairs {
+        let Some(target) = stores.get_mut(&repair.target) else {
+            outcome.unrepairable.push((repair.target, repair.extent));
+            continue;
+        };
+        // The planner already required source generation >= target report generation;
+        // re-check against the store as it is now, in case it advanced since the report.
+        if generations
+            .get(&repair.source)
+            .is_some_and(|&source_generation| target.generation() > source_generation)
+        {
+            outcome.deferred += 1;
+            continue;
+        }
+        let installed = fetch(repair.source, repair.extent).and_then(|payload| {
+            target.install(
+                target.generation(),
+                target.size(),
+                vec![(repair.extent, payload)],
+            )
+        });
+        match installed {
+            Ok(()) => outcome.repaired.push(repair),
+            Err(error) => outcome.failed.push((repair, error)),
+        }
+    }
+    outcome
 }
 
 /// Executes one repair between two stores: reads the verified payload from `source` and
@@ -538,6 +623,184 @@ mod tests {
             ),
             Err(Error::Diverged)
         );
+    }
+
+    /// Payloads a fetch closure can serve, extracted from a healthy source store
+    /// before it is moved into the driver's store map.
+    fn payloads(store: &ExtentStore<MemBackend>, ids: &[u64]) -> BTreeMap<ExtentId, Vec<u8>> {
+        ids.iter()
+            .map(|&i| (ExtentId(i), store.read_extent(ExtentId(i)).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn driver_repairs_a_corrupt_extent_byte_identically_from_a_healthy_replica() {
+        let source = store_with(3);
+        let expect = source.read(0, 24).unwrap();
+        let fetched = payloads(&source, &[0, 1, 2]);
+        let mut target = store_with(3);
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[3] ^= 0xFF;
+        let generation = target.generation();
+        let reports = vec![
+            report(1, source.generation(), &[]),
+            report(2, target.generation(), &[1]),
+        ];
+        let mut stores = BTreeMap::from([(NodeId(1), source), (NodeId(2), target)]);
+        let mut calls = Vec::new();
+        let outcome = drive_repairs(&reports, 10, &mut stores, |node, extent| {
+            calls.push((node, extent));
+            fetched.get(&extent).cloned().ok_or(Error::Corrupt(extent))
+        });
+        assert_eq!(
+            outcome.repaired,
+            vec![Repair {
+                target: NodeId(2),
+                source: NodeId(1),
+                extent: ExtentId(1)
+            }]
+        );
+        assert_eq!(calls, vec![(NodeId(1), ExtentId(1))]);
+        assert!(outcome.unrepairable.is_empty());
+        assert!(outcome.failed.is_empty() && outcome.deferred == 0);
+        let target = &stores[&NodeId(2)];
+        // Byte-identical to the healthy replica, sequence unmoved, scrub now clean.
+        // This fails if repair is stubbed out: the extent would still be corrupt.
+        assert_eq!(target.read(0, 24).unwrap(), expect);
+        assert_eq!(target.generation(), generation);
+        assert_eq!(scan_batch(target, None, 100).0, vec![]);
+    }
+
+    #[test]
+    fn driver_defers_a_stale_source_and_reports_the_extent_unrepairable() {
+        // The only healthy copy is a generation behind the corrupt target: using it
+        // could overwrite newer data, so nothing is fetched or applied.
+        let mut target = store_with(3);
+        target.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let reports = vec![
+            report(1, target.generation() - 1, &[]),
+            report(2, target.generation(), &[0]),
+        ];
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
+            panic!("a stale source must never be fetched")
+        });
+        assert!(outcome.repaired.is_empty() && outcome.failed.is_empty());
+        assert_eq!(outcome.unrepairable, vec![(NodeId(2), ExtentId(0))]);
+        assert_eq!(
+            stores[&NodeId(2)].read(0, 8),
+            Err(Error::Corrupt(ExtentId(0)))
+        );
+
+        // Same guard at apply time: the reports were current, but the target store
+        // advanced past the source's generation before the driver ran.
+        let mut target = store_with(3);
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+        let reports = vec![
+            report(1, target.generation(), &[]),
+            report(2, target.generation(), &[1]),
+        ];
+        target.write(16, &[9; 8]).unwrap(); // generation now ahead of the source
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
+            panic!("a source the target has outrun must never be fetched")
+        });
+        assert!(outcome.repaired.is_empty() && outcome.unrepairable.is_empty());
+        assert_eq!(outcome.deferred, 1);
+        assert_eq!(
+            stores[&NodeId(2)].read(8, 8),
+            Err(Error::Corrupt(ExtentId(1)))
+        );
+    }
+
+    #[test]
+    fn driver_never_fetches_from_a_corrupt_replica() {
+        // Nodes 1 and 2 are both corrupt on extent 0, node 3 is healthy and current:
+        // only node 3 may be fetched from, for both targets.
+        let source = store_with(2);
+        let fetched = payloads(&source, &[0, 1]);
+        let mut stores = BTreeMap::new();
+        for id in [1, 2] {
+            let mut s = store_with(2);
+            s.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+            stores.insert(NodeId(id), s);
+        }
+        stores.insert(NodeId(3), source);
+        let reports = vec![report(1, 2, &[0]), report(2, 2, &[0]), report(3, 2, &[])];
+        let mut calls = Vec::new();
+        let outcome = drive_repairs(&reports, 10, &mut stores, |node, extent| {
+            calls.push(node);
+            fetched.get(&extent).cloned().ok_or(Error::Corrupt(extent))
+        });
+        assert_eq!(outcome.repaired.len(), 2);
+        assert!(outcome.repaired.iter().all(|r| r.source == NodeId(3)));
+        assert_eq!(calls, vec![NodeId(3), NodeId(3)]);
+        for id in [1, 2] {
+            assert_eq!(stores[&NodeId(id)].read(0, 8).unwrap(), vec![1; 8]);
+        }
+
+        // With no healthy copy at all, nothing is fetched and both extents are
+        // reported unrepairable instead of being silently dropped.
+        let reports = vec![report(1, 2, &[0]), report(2, 2, &[0])];
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
+            panic!("a corrupt extent must never be a repair source")
+        });
+        assert!(outcome.repaired.is_empty());
+        assert_eq!(
+            outcome.unrepairable,
+            vec![(NodeId(1), ExtentId(0)), (NodeId(2), ExtentId(0))]
+        );
+    }
+
+    #[test]
+    fn driver_respects_the_rate_limit_and_surfaces_fetch_failures() {
+        let source = store_with(3);
+        let fetched = payloads(&source, &[0, 1, 2]);
+        let mut target = store_with(3);
+        for id in [0, 2] {
+            target.backend_mut().blob_mut(ExtentId(id)).unwrap()[0] ^= 0xFF;
+        }
+        let reports = vec![report(1, 3, &[]), report(2, 3, &[0, 2])];
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+
+        // Limit 1: one repair lands, the other is deferred, not dropped.
+        let outcome = drive_repairs(&reports, 1, &mut stores, |_, extent| {
+            fetched.get(&extent).cloned().ok_or(Error::Corrupt(extent))
+        });
+        assert_eq!(outcome.repaired.len(), 1);
+        assert_eq!(outcome.deferred, 1);
+        assert_eq!(
+            scan_batch(&stores[&NodeId(2)], None, 100).0,
+            vec![ExtentId(2)]
+        );
+
+        // A fetch failure is surfaced with its repair and changes nothing.
+        let reports = vec![report(1, 3, &[]), report(2, 3, &[2])];
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, extent| {
+            Err(Error::Corrupt(extent))
+        });
+        assert!(outcome.repaired.is_empty() && outcome.unrepairable.is_empty());
+        assert_eq!(
+            outcome.failed,
+            vec![(
+                Repair {
+                    target: NodeId(2),
+                    source: NodeId(1),
+                    extent: ExtentId(2)
+                },
+                Error::Corrupt(ExtentId(2))
+            )]
+        );
+        assert_eq!(
+            scan_batch(&stores[&NodeId(2)], None, 100).0,
+            vec![ExtentId(2)]
+        );
+
+        // A target store the driver was not given is unrepairable for this call.
+        let mut empty: BTreeMap<NodeId, ExtentStore<MemBackend>> = BTreeMap::new();
+        let outcome = drive_repairs(&reports, 10, &mut empty, |_, _| {
+            panic!("nothing to install into, so nothing to fetch")
+        });
+        assert_eq!(outcome.unrepairable, vec![(NodeId(2), ExtentId(2))]);
     }
 
     #[test]

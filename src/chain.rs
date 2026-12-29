@@ -164,9 +164,10 @@ pub enum Output {
     /// diverged from the chain history ([`Error::Diverged`]); it stops making progress
     /// until an operator replaces it (a diverged replica must be wiped and rejoined
     /// empty, and serves no reads or writes as a member meanwhile).
-    // shortcut: no automatic replica repair is wired into the replica yet; the scrub/repair
-    // planner lives in crate::scrub (docs/volume-integration.md), revisit when the volume
-    // controller drives it.
+    // shortcut: the replica does not drive scrub/repair itself yet; the planner and the
+    // sans-IO repair driver live in crate::scrub (plan_repairs / drive_repairs), and the
+    // volume controller's scrub cadence and extent-fetch transport remain unwired
+    // (docs/volume-integration.md), revisit when the controller drives them.
     Fault {
         error: Error,
     },
