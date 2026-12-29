@@ -254,6 +254,7 @@ fn error_code(e: &ExtentError) -> u16 {
         ExtentError::OutOfRange => code::OUT_OF_RANGE,
         ExtentError::Corrupt(_) | ExtentError::CorruptMeta => code::CORRUPT,
         ExtentError::InvalidExtentSize => code::INTERNAL,
+        ExtentError::Diverged | ExtentError::Unverified => code::UNAVAILABLE,
     }
 }
 

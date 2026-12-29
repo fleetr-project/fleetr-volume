@@ -17,8 +17,8 @@
 //! where healthy, current replicas live. It carries no scheduler dependency.
 
 use crate::chain::NodeId;
-use crate::extent::{Backend, Error, ExtentId, ExtentStore};
-use std::collections::BTreeSet;
+use crate::extent::{crc32, Backend, Error, ExtentId, ExtentStore};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Verifies stored extents with id greater than `after` (or from the start when `None`),
 /// at most `limit` of them, in ascending order. Returns the corrupt extents found and the
@@ -69,6 +69,96 @@ impl ReplicaReport {
     pub fn is_healthy(&self) -> bool {
         self.corrupt.is_empty()
     }
+}
+
+/// What a replica reports about itself when it wants to join (or rejoin) a chain: its
+/// generation, logical size, extent size, and the CRC of every stored extent's payload
+/// (`None` for an extent whose stored CRC does not verify). A never-written extent is
+/// absent from the list and reads as zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinReport {
+    pub node: NodeId,
+    pub generation: u64,
+    pub size: u64,
+    pub extent_size: u32,
+    pub extents: Vec<(ExtentId, Option<u32>)>,
+}
+
+/// Builds the [`JoinReport`] for a replica's store. Pure: it only reads the store.
+pub fn join_report<B: Backend>(node: NodeId, store: &ExtentStore<B>) -> JoinReport {
+    let extents = store
+        .backend()
+        .list()
+        .into_iter()
+        .map(|id| {
+            let crc = store.read_extent(id).ok().map(|payload| crc32(&payload));
+            (id, crc)
+        })
+        .collect();
+    JoinReport {
+        node,
+        generation: store.generation(),
+        size: store.size(),
+        extent_size: store.extent_size(),
+        extents,
+    }
+}
+
+/// Verifies that `candidate` is empty or a prefix of the history `reference` holds, so it
+/// may join the chain behind (or, when a caller checks before promotion, ahead of) the
+/// reference. `reference_dirty_since_candidate` must list the extents the reference
+/// changed after the candidate's generation (its store's `dirty_since`): those extents
+/// legitimately differ and are exempt from comparison, on the condition that joining
+/// replaces them wholesale (the chain snapshot does) rather than merging into them.
+///
+/// Returns [`Error::Diverged`] when the candidate is ahead of the reference (generation
+/// or size), when its size disagrees at equal generation, when the extent sizes differ,
+/// when a non-exempt extent's CRC differs from the reference's, or when a non-exempt
+/// candidate extent is corrupt and so cannot be verified. A corrupt non-exempt extent
+/// on the reference side returns [`Error::Corrupt`] instead: the reference cannot vouch
+/// for the candidate, which is the reference's fault, not the candidate's divergence.
+///
+/// This is a pure function of the two reports; a caller that wants to promote a replica
+/// to head (where no predecessor exists to verify it in-band) must supply the current
+/// tail's report as `reference` and check the candidate before reconfiguring.
+pub fn verify_join(
+    candidate: &JoinReport,
+    reference: &JoinReport,
+    reference_dirty_since_candidate: &[ExtentId],
+) -> Result<(), Error> {
+    if candidate.extent_size != reference.extent_size
+        || candidate.generation > reference.generation
+        || candidate.size > reference.size
+        || (candidate.generation == reference.generation && candidate.size != reference.size)
+    {
+        return Err(Error::Diverged);
+    }
+    let dirty: BTreeSet<ExtentId> = reference_dirty_since_candidate.iter().copied().collect();
+    let cand: BTreeMap<ExtentId, Option<u32>> = candidate.extents.iter().copied().collect();
+    let refr: BTreeMap<ExtentId, Option<u32>> = reference.extents.iter().copied().collect();
+    // A never-written extent reads as zeros on either side.
+    let zero_crc = crc32(&vec![0u8; candidate.extent_size as usize]);
+    let ids: BTreeSet<ExtentId> = cand.keys().chain(refr.keys()).copied().collect();
+    for id in ids {
+        if dirty.contains(&id) {
+            continue;
+        }
+        let cand_crc = match cand.get(&id) {
+            Some(Some(crc)) => *crc,
+            // Corrupt and not about to be replaced wholesale: unverifiable, so divergent.
+            Some(None) => return Err(Error::Diverged),
+            None => zero_crc,
+        };
+        let ref_crc = match refr.get(&id) {
+            Some(Some(crc)) => *crc,
+            Some(None) => return Err(Error::Corrupt(id)),
+            None => zero_crc,
+        };
+        if cand_crc != ref_crc {
+            return Err(Error::Diverged);
+        }
+    }
+    Ok(())
 }
 
 /// One planned repair: copy `extent` from `source` to `target`.
@@ -317,6 +407,137 @@ mod tests {
         assert_eq!(limited.repairs.len(), 1);
         assert_eq!(limited.deferred, 1);
         assert!(limited.unrepairable.is_empty());
+    }
+
+    #[test]
+    fn verify_join_accepts_empty_and_prefix_replicas() {
+        // Reference history: extent 0 at generation 1, extent 1 at generation 2.
+        let mut reference = store_with(2);
+        let reference_report = join_report(NodeId(1), &reference);
+        assert_eq!(reference_report.generation, 2);
+        assert_eq!(reference_report.extents.len(), 2);
+        assert!(reference_report
+            .extents
+            .iter()
+            .all(|(_, crc)| crc.is_some()));
+
+        // Empty candidate: everything the reference changed is exempt (dirty since 0).
+        let empty = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
+        let empty_report = join_report(NodeId(2), &empty);
+        assert_eq!(
+            verify_join(&empty_report, &reference_report, &reference.dirty_since(0)),
+            Ok(())
+        );
+
+        // Prefix candidate at generation 1: extent 1 is exempt, extent 0 must match.
+        let mut prefix = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
+        prefix.write(0, &[1; 8]).unwrap();
+        let prefix_report = join_report(NodeId(3), &prefix);
+        assert_eq!(
+            verify_join(&prefix_report, &reference_report, &reference.dirty_since(1)),
+            Ok(())
+        );
+        // Without the dirty exemption the same pair is (correctly) not a prefix proof:
+        // extent 1 differs and nothing would replace it wholesale.
+        assert_eq!(
+            verify_join(&prefix_report, &reference_report, &[]),
+            Err(Error::Diverged)
+        );
+        // A later partial overwrite of a prefix extent is exempt only via dirty_since.
+        reference.write(4, &[0xEE; 4]).unwrap(); // generation 3, extent 0
+        let reference_report = join_report(NodeId(1), &reference);
+        assert_eq!(
+            verify_join(&prefix_report, &reference_report, &reference.dirty_since(1)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_join_rejects_divergent_replicas() {
+        let reference = store_with(2); // generation 2, size 16
+        let reference_report = join_report(NodeId(1), &reference);
+        let dirty = reference.dirty_since(2);
+        assert!(dirty.is_empty());
+
+        // Same generation and size, different bytes: CRC mismatch.
+        let mut divergent = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
+        divergent.write(0, &[9; 8]).unwrap();
+        divergent.write(8, &[2; 8]).unwrap();
+        assert_eq!(
+            verify_join(
+                &join_report(NodeId(2), &divergent),
+                &reference_report,
+                &dirty
+            ),
+            Err(Error::Diverged)
+        );
+
+        // An extra write the chain never saw, on an extent the chain never touched.
+        let mut extra = store_with(2);
+        extra.write(16, &[7; 8]).unwrap(); // generation 3, ahead of the reference
+        assert_eq!(
+            verify_join(&join_report(NodeId(3), &extra), &reference_report, &dirty),
+            Err(Error::Diverged)
+        );
+
+        // Ahead in size at equal generation (a divergent write extended the volume).
+        let mut extended = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
+        extended.write(0, &[1; 8]).unwrap();
+        extended.write(16, &[0; 8]).unwrap();
+        assert_eq!(
+            verify_join(
+                &join_report(NodeId(4), &extended),
+                &reference_report,
+                &dirty
+            ),
+            Err(Error::Diverged)
+        );
+
+        // Corrupt candidate extent that no snapshot would replace: unverifiable.
+        let mut corrupt = store_with(2);
+        corrupt.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let corrupt_report = join_report(NodeId(5), &corrupt);
+        assert_eq!(corrupt_report.extents[0], (ExtentId(0), None));
+        assert_eq!(
+            verify_join(&corrupt_report, &reference_report, &dirty),
+            Err(Error::Diverged)
+        );
+        // The same corrupt extent is fine when it is dirty since the candidate's
+        // generation on the reference, because the snapshot replaces it wholesale.
+        let mut newer = store_with(2);
+        newer.write(0, &[5; 8]).unwrap(); // generation 3, extent 0 dirty since 2
+        assert_eq!(
+            verify_join(
+                &corrupt_report,
+                &join_report(NodeId(1), &newer),
+                &newer.dirty_since(2)
+            ),
+            Ok(())
+        );
+
+        // Corrupt reference extent: the reference cannot vouch, which is its fault.
+        let mut bad_reference = store_with(2);
+        bad_reference.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+        assert_eq!(
+            verify_join(
+                &join_report(NodeId(6), &store_with(2)),
+                &join_report(NodeId(1), &bad_reference),
+                &dirty
+            ),
+            Err(Error::Corrupt(ExtentId(1)))
+        );
+
+        // Different extent size: CRCs are not comparable.
+        let mut other_size = ExtentStore::with_extent_size(MemBackend::new(), 16).unwrap();
+        other_size.write(0, &[1; 16]).unwrap();
+        assert_eq!(
+            verify_join(
+                &join_report(NodeId(7), &other_size),
+                &reference_report,
+                &dirty
+            ),
+            Err(Error::Diverged)
+        );
     }
 
     #[test]
