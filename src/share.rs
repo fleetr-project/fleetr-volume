@@ -357,16 +357,11 @@ impl ShareServer {
                 self.finish_write(token, Response::Err(code::EMPTY_WRITE), out)
             }
             // A redirect is only produced before the write entered the chain, so the client
-            // can retry it safely.
-            chain::Output::Redirect { .. } => {
-                // shortcut: the redirect output carries no token, so the most recently submitted
-                // write is failed; this holds because the caller feeds each head output back
-                // right after submitting the input that produced it. Revisit by adding a token
-                // to `chain::Output::Redirect` (open an Issue in this repo if it becomes needed).
-                if let Some((&token, _)) = self.writes.iter().next_back() {
-                    self.finish_write(token, Response::Err(code::UNAVAILABLE), out);
-                }
-            }
+            // can retry it safely. The token names exactly which write was refused; other
+            // in-flight writes are untouched.
+            chain::Output::Redirect {
+                token: Some(token), ..
+            } => self.finish_write(token, Response::Err(code::UNAVAILABLE), out),
             _ => {}
         }
     }
@@ -684,5 +679,63 @@ mod tests {
         );
         assert_eq!(r.reply(1, 3), Some(&Response::Err(code::OUT_OF_RANGE)));
         assert_eq!(r.server.inflight_writes(), 0);
+    }
+
+    #[test]
+    fn redirect_fails_only_the_write_it_names() {
+        // Two writes in flight (tokens 0 and 1) plus a flush waiting on both. The head
+        // then redirects the first, older write: only that client is failed, the second
+        // write stays in flight and can still complete, and the flush then answers.
+        let mut server = ShareServer::new();
+        let mut replies = Vec::new();
+        let collect = |outs: Vec<Output>, replies: &mut Vec<(ClientId, u64, Response)>| {
+            for o in outs {
+                if let Output::Reply { client, id, resp } = o {
+                    replies.push((client, id, resp));
+                }
+            }
+        };
+        for (client, id, offset) in [(1, 1, 0), (2, 1, 4)] {
+            let outs = server.step(Input::Request {
+                client: ClientId(client),
+                id,
+                req: write(offset, b"data"),
+            });
+            collect(outs, &mut replies);
+        }
+        let outs = server.step(Input::Request {
+            client: ClientId(1),
+            id: 2,
+            req: Request::Flush,
+        });
+        collect(outs, &mut replies);
+        assert_eq!(server.inflight_writes(), 2);
+
+        let outs = server.step(Input::HeadOutput(chain::Output::Redirect {
+            to: Some(n(9)),
+            token: Some(0),
+        }));
+        collect(outs, &mut replies);
+        assert_eq!(
+            replies,
+            vec![(ClientId(1), 1, Response::Err(code::UNAVAILABLE))],
+            "the redirect must fail the named write only"
+        );
+        assert_eq!(server.inflight_writes(), 1);
+
+        let outs = server.step(Input::HeadOutput(chain::Output::WriteComplete {
+            seq: 1,
+            token: Some(1),
+        }));
+        collect(outs, &mut replies);
+        assert_eq!(
+            replies,
+            vec![
+                (ClientId(1), 1, Response::Err(code::UNAVAILABLE)),
+                (ClientId(2), 1, Response::Ok),
+                (ClientId(1), 2, Response::Ok),
+            ]
+        );
+        assert_eq!(server.inflight_writes(), 0);
     }
 }

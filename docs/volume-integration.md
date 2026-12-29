@@ -120,14 +120,11 @@ volume remains readable from the other replicas through the share.
 
 ## RWX share hardening
 
-`share.rs` currently fails the most recently submitted write when the chain redirects,
-because `chain::Output::Redirect` carries no token correlating it to a client request
-(shortcut in `share.rs`). With pipelined clients that can fail the wrong write. The
-child Issue in this repo: add a token to `Redirect` (and audit `WriteFailed`/
-`WriteRejected` for the same correlation), thread it through `ShareServer`, and test
-that a redirect fails exactly the redirected request while earlier/later pipelined
-writes complete. Until then the share is correct only for the feed-output-immediately
-calling pattern documented in `share.rs`.
+`chain::Output::Redirect` carries the originating write's token (`None` for a read,
+whose input has no token and which the tail answers in order), so `share.rs` fails
+exactly the redirected write and leaves other pipelined writes in flight. A test
+covers a redirect naming the older of two in-flight writes while the later one still
+completes. `WriteFailed` and `WriteRejected` already carry their write's token.
 
 ## Failure semantics
 

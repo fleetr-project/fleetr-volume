@@ -126,9 +126,12 @@ pub enum Output {
     },
     /// Result of a [`Input::Read`] served by the tail.
     ReadDone(Result<Vec<u8>, Error>),
-    /// The request must go to `head` (writes) or `tail` (reads) instead.
+    /// The request must go to `head` (writes) or `tail` (reads) instead. `token` is the
+    /// originating client write's token; it is `None` for a read, whose input carries no
+    /// token (read callers correlate by order, as reads are answered in order).
     Redirect {
         to: Option<NodeId>,
+        token: Option<u64>,
     },
     /// A message or reconfiguration was rejected because of its epoch or sender.
     Rejected {
@@ -239,6 +242,7 @@ impl<B: Backend> Replica<B> {
                 } else {
                     out.push(Output::Redirect {
                         to: self.chain.tail(),
+                        token: None,
                     });
                 }
             }
@@ -256,6 +260,7 @@ impl<B: Backend> Replica<B> {
         if !self.is_head() {
             out.push(Output::Redirect {
                 to: self.chain.head(),
+                token: Some(token),
             });
             return;
         }
@@ -992,9 +997,21 @@ mod tests {
                 data: vec![1],
             },
         );
-        assert_eq!(outs, vec![Output::Redirect { to: Some(n(1)) }]);
+        assert_eq!(
+            outs,
+            vec![Output::Redirect {
+                to: Some(n(1)),
+                token: Some(1)
+            }]
+        );
         let outs = c.apply(n(1), Input::Read { offset: 0, len: 0 });
-        assert_eq!(outs, vec![Output::Redirect { to: Some(n(3)) }]);
+        assert_eq!(
+            outs,
+            vec![Output::Redirect {
+                to: Some(n(3)),
+                token: None
+            }]
+        );
     }
 
     #[test]
