@@ -34,11 +34,19 @@
 //!
 //! The state machine never touches sockets, files or clocks: the caller feeds [`Input`]s,
 //! delivers the returned [`Output::Send`]s, and calls [`Input::Tick`] to drive retransmission.
+//!
+//! Scrubbing: a serving member (in the chain, not verifying, not faulted) also advances a
+//! bounded background scrub pass on each [`Input::Tick`] (see
+//! [`DEFAULT_SCRUB_BUDGET_BYTES`]) and emits [`Output::ScrubReport`] when a pass completes,
+//! so bit rot is found by the replica itself instead of waiting for an external controller
+//! to drive [`crate::scrub::scan_batch`]. The report feeds
+//! [`crate::scrub::plan_repairs`] directly; cross-replica repair scheduling and the
+//! extent-fetch transport remain the controller's job.
 
 use crate::extent::{Backend, Error, ExtentId, ExtentStore};
 use crate::scrub::{
-    join_report, join_report_batches, verify_join, JoinReport, JoinReportBatch,
-    JOIN_REPORT_BATCH_MAX_EXTENTS,
+    join_report, join_report_batches, scan_batch, verify_join, JoinReport, JoinReportBatch,
+    ReplicaReport, JOIN_REPORT_BATCH_MAX_EXTENTS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -172,14 +180,26 @@ pub enum Output {
     /// diverged from the chain history ([`Error::Diverged`]); it stops making progress
     /// until an operator replaces it (a diverged replica must be wiped and rejoined
     /// empty, and serves no reads or writes as a member meanwhile).
-    // shortcut: the replica does not drive scrub/repair itself yet; the planner and the
-    // sans-IO repair driver live in crate::scrub (plan_repairs / drive_repairs), and the
-    // volume controller's scrub cadence and extent-fetch transport remain unwired
-    // (docs/volume-integration.md), revisit when the controller drives them.
     Fault {
         error: Error,
     },
+    /// A background scrub pass over every stored extent completed; the report lists
+    /// exactly the extents whose CRC failed during the pass (never silently repaired or
+    /// hidden) at the store generation when the pass completed. Feed it to
+    /// [`crate::scrub::plan_repairs`] together with the other replicas' reports.
+    // shortcut: the replica drives its own scrub cadence now, but cross-replica repair
+    // scheduling and the extent-fetch transport in the integration repo remain unwired
+    // (docs/volume-integration.md), revisit when the volume controller drives them.
+    ScrubReport(ReplicaReport),
 }
+
+/// Default per-[`Input::Tick`] scrub budget in bytes: one default-sized (1 MiB) extent
+/// per tick. Hypothesis (docs/volume-integration.md): one full pass per replica per day
+/// at 1 MiB extents is cheap enough; a caller ticking once per second covers ~86 GiB per
+/// day at this budget, so volumes up to that size get at least one pass a day. Verify
+/// against real disk throughput once an on-disk backend exists, and tune per replica
+/// with [`Replica::set_scrub_budget_bytes`].
+pub const DEFAULT_SCRUB_BUDGET_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 struct Pending {
@@ -218,6 +238,12 @@ pub struct Replica<B: Backend> {
     catch_up_attempt: u64,
     /// A successor's partially accumulated join report, if a burst is in flight.
     pending_join: Option<PendingJoin>,
+    /// Last extent the current scrub pass checked; `None` at the start of a pass.
+    scrub_cursor: Option<ExtentId>,
+    /// Corrupt extents found so far in the current scrub pass.
+    scrub_corrupt: BTreeSet<ExtentId>,
+    /// Bytes of extents one `Tick` may scrub; 0 pauses scrubbing in place.
+    scrub_budget_bytes: u64,
 }
 
 /// A successor's join report being accumulated batch by batch. Only batches of this
@@ -261,6 +287,67 @@ impl<B: Backend> Replica<B> {
             verified_generation: None,
             catch_up_attempt: 0,
             pending_join: None,
+            scrub_cursor: None,
+            scrub_corrupt: BTreeSet::new(),
+            scrub_budget_bytes: DEFAULT_SCRUB_BUDGET_BYTES,
+        }
+    }
+
+    /// Sets the per-[`Input::Tick`] scrub budget in bytes (default
+    /// [`DEFAULT_SCRUB_BUDGET_BYTES`]). A tick checks at most
+    /// `budget / extent_size` extents, but always at least one when the budget is
+    /// non-zero, so a budget below one extent still makes progress; a budget of 0
+    /// pauses scrubbing without losing the pass position.
+    pub fn set_scrub_budget_bytes(&mut self, budget_bytes: u64) {
+        self.scrub_budget_bytes = budget_bytes;
+    }
+
+    pub fn scrub_budget_bytes(&self) -> u64 {
+        self.scrub_budget_bytes
+    }
+
+    /// Last extent the current scrub pass checked, or `None` when the next serving
+    /// tick starts a fresh pass (initially, and after each completed pass).
+    pub fn scrub_cursor(&self) -> Option<ExtentId> {
+        self.scrub_cursor
+    }
+
+    /// Advances the background scrub pass by one tick's budget and emits
+    /// [`Output::ScrubReport`] when the pass completes. Only a serving member scrubs:
+    /// a standby outside the chain, a verifying replica (its store may still be
+    /// replaced wholesale by the join snapshot), and a faulted replica (terminal)
+    /// neither scan nor report, and keep their pass position for when they serve.
+    ///
+    /// Findings accumulate across the pass and are reported whole, never repaired or
+    /// hidden here. Writes landing mid-pass are covered as they come: an extent
+    /// written ahead of the cursor is checked in this pass, one rewritten behind it
+    /// waits for the next; an extent repaired mid-pass stays in this pass's report,
+    /// which is harmless because repair planning re-verifies before copying.
+    fn scrub_tick(&mut self, out: &mut Vec<Output>) {
+        if self.faulted || self.verifying || self.chain.position(self.id).is_none() {
+            return;
+        }
+        if self.scrub_budget_bytes == 0 {
+            return;
+        }
+        let limit = (self.scrub_budget_bytes / u64::from(self.store.extent_size())).max(1);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let (corrupt, cursor) = scan_batch(&self.store, self.scrub_cursor, limit);
+        self.scrub_corrupt.extend(corrupt);
+        // The pass is complete when nothing stored remains beyond the cursor (an
+        // empty store completes trivially). Wrap to a fresh pass and report the
+        // whole pass's findings on this same tick.
+        let complete =
+            cursor.is_none_or(|c| !self.store.backend().list().into_iter().any(|id| id > c));
+        if complete {
+            self.scrub_cursor = None;
+            out.push(Output::ScrubReport(ReplicaReport {
+                node: self.id,
+                generation: self.store.generation(),
+                corrupt: std::mem::take(&mut self.scrub_corrupt),
+            }));
+        } else {
+            self.scrub_cursor = cursor;
         }
     }
 
@@ -358,6 +445,7 @@ impl<B: Backend> Replica<B> {
                 } else {
                     self.resend_pending(0, &mut out);
                 }
+                self.scrub_tick(&mut out);
             }
         }
         out
@@ -1916,5 +2004,112 @@ mod tests {
             o,
             Output::Send { to, msg: Message::CatchUp { epoch: 1, report } } if *to == n(1) && report.generation == 0
         )));
+    }
+
+    /// A store holding `count` extents (extent `i` filled with byte `i + 1`), so its
+    /// generation is `count`.
+    fn filled_store(count: u64) -> ExtentStore<MemBackend> {
+        let mut store = ExtentStore::with_extent_size(MemBackend::new(), ES).unwrap();
+        for i in 0..count {
+            store
+                .write(i * u64::from(ES), &[(i as u8).wrapping_add(1); ES as usize])
+                .unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn tick_scrub_advances_by_budget_and_reports_the_corrupt_extent() {
+        let chain = Chain::new(vec![n(1)], 1);
+        let mut r = Replica::new(n(1), chain, filled_store(5));
+        r.store.backend_mut().blob_mut(ExtentId(3)).unwrap()[0] ^= 0xFF;
+        // Two extents per tick: the budget bounds each tick's scan exactly.
+        r.set_scrub_budget_bytes(2 * u64::from(ES));
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), Some(ExtentId(1)));
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), Some(ExtentId(3)));
+        // The third tick checks the last extent and completes the pass: exactly the
+        // corrupted extent is reported, at the store generation, repair-ready.
+        assert_eq!(
+            r.step(Input::Tick),
+            vec![Output::ScrubReport(ReplicaReport {
+                node: n(1),
+                generation: 5,
+                corrupt: BTreeSet::from([ExtentId(3)]),
+            })]
+        );
+        assert_eq!(r.scrub_cursor(), None, "a completed pass wraps the cursor");
+        // The next tick starts a fresh pass from the beginning.
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), Some(ExtentId(1)));
+    }
+
+    #[test]
+    fn verifying_faulted_and_standby_replicas_do_not_scrub() {
+        let chain = Chain::new(vec![n(1), n(2)], 1);
+        let mut store = filled_store(3);
+        store.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        // Non-empty store with a predecessor: starts verifying.
+        let mut r = Replica::new(n(2), chain.clone(), store);
+        assert!(r.is_verifying());
+        r.set_scrub_budget_bytes(u64::MAX);
+        let outs = r.step(Input::Tick);
+        assert!(
+            outs.iter().all(|o| matches!(
+                o,
+                Output::Send {
+                    msg: Message::CatchUp { .. },
+                    ..
+                }
+            )),
+            "a verifying replica re-asks for verification instead of scrubbing: {outs:?}"
+        );
+        assert_eq!(r.scrub_cursor(), None);
+
+        // Faulted by a Diverged verdict: terminal, no scrub, no report.
+        r.step(Input::Recv {
+            from: n(1),
+            msg: Message::Diverged {
+                epoch: 1,
+                generation: 3,
+            },
+        });
+        assert!(r.is_faulted());
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), None);
+
+        // A standby outside the chain is not a serving member either.
+        let mut store = filled_store(3);
+        store.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let mut standby = Replica::new(n(9), chain, store);
+        standby.set_scrub_budget_bytes(u64::MAX);
+        assert!(standby.step(Input::Tick).is_empty());
+        assert_eq!(standby.scrub_cursor(), None);
+    }
+
+    #[test]
+    fn scrub_budget_zero_pauses_and_sub_extent_budget_still_progresses() {
+        let chain = Chain::new(vec![n(1)], 1);
+        let mut r = Replica::new(n(1), chain, filled_store(3));
+        r.store.backend_mut().blob_mut(ExtentId(2)).unwrap()[0] ^= 0xFF;
+        // Zero budget pauses in place: no scan, no report.
+        r.set_scrub_budget_bytes(0);
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), None);
+        // A budget below one extent still checks one extent per tick.
+        r.set_scrub_budget_bytes(1);
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), Some(ExtentId(0)));
+        assert!(r.step(Input::Tick).is_empty());
+        assert_eq!(r.scrub_cursor(), Some(ExtentId(1)));
+        assert_eq!(
+            r.step(Input::Tick),
+            vec![Output::ScrubReport(ReplicaReport {
+                node: n(1),
+                generation: 3,
+                corrupt: BTreeSet::from([ExtentId(2)]),
+            })]
+        );
     }
 }
