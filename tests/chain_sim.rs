@@ -110,6 +110,15 @@ impl VolNode {
                     .push(r.map_err(|e| format!("{e:?}"))),
                 // Stale-epoch traffic after a reconfiguration is rejected by design.
                 Output::Rejected { .. } => {}
+                // Serving replicas scrub on Tick; this harness injects no bit rot, so
+                // every completed pass must report healthy. A corrupt finding here
+                // would mean replication itself damaged an extent.
+                Output::ScrubReport(report) => {
+                    assert!(
+                        report.is_healthy(),
+                        "scrub found corruption without injected bit rot: {report:?}"
+                    );
+                }
                 other => self.log.borrow_mut().other.push(format!("{other:?}")),
             }
         }

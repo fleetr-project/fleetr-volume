@@ -79,11 +79,16 @@ with a strictly higher epoch (already implemented in `chain.rs`). Rules:
 
 Every replica continuously re-verifies its stored extents (`scrub::scan_batch`):
 
-- Cadence: the agent/controller drives batches with a byte budget per interval
-  (hypothesis: one full pass per replica per day at 1 MiB extents is cheap enough;
-  verify against real disk throughput once an on-disk backend exists). The cursor makes
-  a pass resumable across restarts and rate-limitable to any budget; a zero budget
-  pauses without losing position.
+- Cadence: each serving replica drives its own pass from `Input::Tick`
+  (fleetr-project/fleetr-volume#29): a per-tick byte budget
+  (`chain::DEFAULT_SCRUB_BUDGET_BYTES`, one 1 MiB extent per tick by default,
+  configurable per replica, zero pauses without losing position) bounds each tick's
+  scan, and a completed pass emits `chain::Output::ScrubReport` for the controller to
+  feed to `plan_repairs`. Verifying, faulted, and standby replicas do not scrub.
+  Hypothesis: one full pass per replica per day at 1 MiB extents is cheap enough — a
+  once-per-second tick at the default budget covers ~86 GiB/day; verify against real
+  disk throughput once an on-disk backend exists. Cross-replica repair scheduling and
+  the extent-fetch transport remain controller wiring.
 - Only stored extents are checked; never-written extents read as zeros and have no bytes
   to rot. The metadata record is CRC-checked on open already (`Error::CorruptMeta`).
 - On CRC mismatch the extent is reported corrupt in the replica's `ReplicaReport` and
