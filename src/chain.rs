@@ -18,8 +18,11 @@
 //! Join verification: a replica that gains a predecessor through [`Input::Reconfigure`] (or is
 //! created with a non-empty store and a predecessor, as after a crash) does not serve reads,
 //! ack, or forward pending writes until its predecessor verifies it. Its [`Message::CatchUp`]
-//! carries a [`JoinReport`] (generation, size, per-extent CRCs); the predecessor checks it with
-//! [`verify_join`] and answers [`Message::Verified`] plus any snapshot needed, or
+//! messages carry the join report (generation, size, per-extent CRCs) in bounded batches
+//! ([`JoinReportBatch`], at most [`JOIN_REPORT_BATCH_MAX_EXTENTS`] CRCs per message, so one
+//! message never grows with the volume); the predecessor accumulates one attempt's batches,
+//! checks the reassembled report with [`verify_join`] and answers [`Message::Verified`] plus
+//! any snapshot needed, or
 //! [`Message::Diverged`] when the replica holds writes the chain never saw. A diverged replica
 //! faults ([`Output::Fault`] with [`Error::Diverged`]) and serves nothing as a member until an
 //! operator wipes it and rejoins it empty; divergent writes are never merged, because chain
@@ -33,8 +36,11 @@
 //! delivers the returned [`Output::Send`]s, and calls [`Input::Tick`] to drive retransmission.
 
 use crate::extent::{Backend, Error, ExtentId, ExtentStore};
-use crate::scrub::{join_report, verify_join, JoinReport};
-use std::collections::BTreeMap;
+use crate::scrub::{
+    join_report, join_report_batches, verify_join, JoinReport, JoinReportBatch,
+    JOIN_REPORT_BATCH_MAX_EXTENTS,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Identifier of a replica node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,8 +93,10 @@ pub enum Message {
     },
     /// Successor -> predecessor: the tail has applied every write up to and including `seq`.
     Ack { epoch: u64, seq: u64 },
-    /// Successor -> predecessor: "here is my state; verify me and bring me up to date".
-    CatchUp { epoch: u64, report: JoinReport },
+    /// Successor -> predecessor: one bounded batch of "here is my state; verify me and
+    /// bring me up to date". A report is a burst of these sharing one attempt id; the
+    /// predecessor answers only once every batch of an attempt has arrived.
+    CatchUp { epoch: u64, report: JoinReportBatch },
     /// Predecessor -> successor: the successor's state is a prefix of the chain history
     /// up to `generation`; it may serve as a member once its store reaches `generation`
     /// (a snapshot for the gap may still be in flight).
@@ -205,6 +213,27 @@ pub struct Replica<B: Backend> {
     /// Generation the predecessor verified us up to; verification completes once the
     /// store reaches it (the snapshot may arrive after the `Verified` reply).
     verified_generation: Option<u64>,
+    /// Attempt id of the last `CatchUp` burst we sent; bumped per burst so the
+    /// predecessor never combines batches describing different store states.
+    catch_up_attempt: u64,
+    /// A successor's partially accumulated join report, if a burst is in flight.
+    pending_join: Option<PendingJoin>,
+}
+
+/// A successor's join report being accumulated batch by batch. Only batches of this
+/// one attempt (and header) may join it; a newer attempt replaces it wholesale, so
+/// stale partial batches can never complete a later verification.
+#[derive(Debug)]
+struct PendingJoin {
+    attempt: u64,
+    node: NodeId,
+    generation: u64,
+    size: u64,
+    extent_size: u32,
+    batches: u64,
+    total_extents: u64,
+    received: BTreeSet<u64>,
+    extents: BTreeMap<ExtentId, Option<u32>>,
 }
 
 impl<B: Backend> Replica<B> {
@@ -230,6 +259,8 @@ impl<B: Backend> Replica<B> {
             verifying,
             joining_empty: false,
             verified_generation: None,
+            catch_up_attempt: 0,
+            pending_join: None,
         }
     }
 
@@ -320,8 +351,9 @@ impl<B: Backend> Replica<B> {
                     // snapshot, or the Verified reply may have been lost), and hold
                     // pending writes back until verification completes.
                     if let Some(prev) = self.chain.predecessor(self.id) {
-                        let msg = self.catch_up_msg();
-                        out.push(self.send(prev, msg));
+                        for msg in self.catch_up_msgs() {
+                            out.push(self.send(prev, msg));
+                        }
                     }
                 } else {
                     self.resend_pending(0, &mut out);
@@ -390,14 +422,21 @@ impl<B: Backend> Replica<B> {
         });
     }
 
-    fn catch_up_msg(&self) -> Message {
-        // shortcut: the report lists every stored extent's CRC, so a CatchUp is
-        // O(extents); revisit with a digest tree or a batched scrub report if volumes
-        // grow large enough for that to matter.
-        Message::CatchUp {
-            epoch: self.chain.epoch,
-            report: join_report(self.id, &self.store),
-        }
+    /// One `CatchUp` burst: the join report split into bounded batches under a fresh
+    /// attempt id. Sequential batches the predecessor accumulates were chosen over a
+    /// digest-first round because they preserve the exact `verify_join` semantics
+    /// (dirty exemptions, corrupt-extent verdicts) with no new comparison logic; the
+    /// cost is total traffic proportional to the extent count, spread over bounded
+    /// messages, and a burst that loses a batch is retried whole on the next `Tick`.
+    fn catch_up_msgs(&mut self) -> Vec<Message> {
+        self.catch_up_attempt = self.catch_up_attempt.wrapping_add(1);
+        join_report_batches(self.id, &self.store, self.catch_up_attempt)
+            .into_iter()
+            .map(|report| Message::CatchUp {
+                epoch: self.chain.epoch,
+                report,
+            })
+            .collect()
     }
 
     /// Completes verification once the store has reached the verified generation.
@@ -473,6 +512,7 @@ impl<B: Backend> Replica<B> {
                 }
             }
             Message::Diverged { .. } => {
+                self.pending_join = None;
                 self.faulted = true;
                 self.verifying = false;
                 self.joining_empty = false;
@@ -509,8 +549,9 @@ impl<B: Backend> Replica<B> {
             // map holds unacked writes, and our Tick re-asks for catch-up).
             if !self.catch_up_sent {
                 self.catch_up_sent = true;
-                let msg = self.catch_up_msg();
-                out.push(self.send(from, msg));
+                for msg in self.catch_up_msgs() {
+                    out.push(self.send(from, msg));
+                }
             }
             return;
         }
@@ -520,8 +561,9 @@ impl<B: Backend> Replica<B> {
             // trigger a burst of snapshots. The next Tick re-arms the request if it was lost.
             if !self.catch_up_sent {
                 self.catch_up_sent = true;
-                let msg = self.catch_up_msg();
-                out.push(self.send(from, msg));
+                for msg in self.catch_up_msgs() {
+                    out.push(self.send(from, msg));
+                }
             }
             return;
         }
@@ -619,16 +661,102 @@ impl<B: Backend> Replica<B> {
         }
     }
 
-    fn on_catch_up(&mut self, from: NodeId, report: JoinReport, out: &mut Vec<Output>) {
+    fn on_catch_up(&mut self, from: NodeId, batch: JoinReportBatch, out: &mut Vec<Output>) {
         if self.verifying {
             // Our own state is not verified yet, so we cannot vouch for a successor.
-            // Drop the request; the successor re-asks on its Tick.
+            // Drop the batch; the successor re-asks on its Tick with a fresh attempt.
             return;
         }
-        if report.node != from {
+        if batch.node != from {
             self.reject(self.chain.epoch, out);
             return;
         }
+        // Accumulate one attempt's batches; no verdict (and no serving, acking, or
+        // forwarding on the successor's behalf) until the report is complete. A
+        // malformed batch (oversized, wrong batch count or length for its header,
+        // header disagreeing with the attempt in flight, an extent reported twice)
+        // discards the whole attempt: the successor's next Tick retries with a fresh
+        // attempt, and nothing partial can verify it meanwhile.
+        let well_formed = batch.batches == JoinReportBatch::batch_count(batch.total_extents)
+            && batch.extents.len() <= JOIN_REPORT_BATCH_MAX_EXTENTS
+            && JoinReportBatch::expected_extents(batch.total_extents, batch.index)
+                == Some(batch.extents.len());
+        if !well_formed {
+            self.pending_join = None;
+            self.reject(self.chain.epoch, out);
+            return;
+        }
+        if let Some(pending) = &self.pending_join {
+            if batch.attempt < pending.attempt {
+                // Stale batch from a superseded attempt: never let it join (or
+                // complete) the attempt now in flight.
+                return;
+            }
+            if batch.attempt == pending.attempt
+                && (batch.node != pending.node
+                    || batch.generation != pending.generation
+                    || batch.size != pending.size
+                    || batch.extent_size != pending.extent_size
+                    || batch.batches != pending.batches
+                    || batch.total_extents != pending.total_extents)
+            {
+                self.pending_join = None;
+                self.reject(self.chain.epoch, out);
+                return;
+            }
+        }
+        if self
+            .pending_join
+            .as_ref()
+            .is_none_or(|pending| batch.attempt > pending.attempt)
+        {
+            // A fresh attempt supersedes any partial one.
+            self.pending_join = Some(PendingJoin {
+                attempt: batch.attempt,
+                node: batch.node,
+                generation: batch.generation,
+                size: batch.size,
+                extent_size: batch.extent_size,
+                batches: batch.batches,
+                total_extents: batch.total_extents,
+                received: BTreeSet::new(),
+                extents: BTreeMap::new(),
+            });
+        }
+        let pending = self.pending_join.as_mut().expect("attempt just ensured");
+        if pending.received.contains(&batch.index) {
+            // Duplicate delivery of a batch already counted: harmless only if it
+            // repeats the same extents; a conflicting repeat discards the attempt.
+            let repeats = batch
+                .extents
+                .iter()
+                .all(|(id, crc)| pending.extents.get(id) == Some(crc));
+            if !repeats {
+                self.pending_join = None;
+                self.reject(self.chain.epoch, out);
+            }
+            return;
+        }
+        for (id, crc) in batch.extents {
+            if pending.extents.insert(id, crc).is_some() {
+                self.pending_join = None;
+                self.reject(self.chain.epoch, out);
+                return;
+            }
+        }
+        pending.received.insert(batch.index);
+        if (pending.received.len() as u64) < pending.batches {
+            return;
+        }
+        let pending = self.pending_join.take().expect("complete attempt");
+        debug_assert_eq!(pending.extents.len() as u64, pending.total_extents);
+        let report = JoinReport {
+            node: pending.node,
+            generation: pending.generation,
+            size: pending.size,
+            extent_size: pending.extent_size,
+            extents: pending.extents.into_iter().collect(),
+        };
         let ours = self.store.generation();
         let theirs = report.generation;
         let reference = join_report(self.id, &self.store);
@@ -734,6 +862,11 @@ impl<B: Backend> Replica<B> {
             return;
         }
         self.chain = chain;
+        // A new epoch supersedes any partially accumulated join report: batches from
+        // the old epoch are rejected by epoch anyway, and dropping the partial state
+        // also frees a recreated successor (whose attempt ids restart) from being
+        // mistaken for a stale attempt.
+        self.pending_join = None;
         if self.chain.position(self.id).is_none() {
             self.pending.clear();
             self.verifying = false;
@@ -761,8 +894,9 @@ impl<B: Backend> Replica<B> {
             }
         }
         if let Some(prev) = self.chain.predecessor(self.id) {
-            let msg = self.catch_up_msg();
-            out.push(self.send(prev, msg));
+            for msg in self.catch_up_msgs() {
+                out.push(self.send(prev, msg));
+            }
         }
     }
 }
@@ -1495,6 +1629,254 @@ mod tests {
             },
         );
         assert_eq!(read, vec![Output::ReadDone(Ok(c.contents(1)))]);
+    }
+
+    /// A store holding `count` extents (generation `count`), extent `i` filled with
+    /// one repeated byte derived from `i`.
+    fn big_store(count: u64) -> ExtentStore<MemBackend> {
+        let mut store = ExtentStore::with_extent_size(MemBackend::new(), ES).unwrap();
+        for i in 0..count {
+            store
+                .write(i * ES as u64, &[(i % 251) as u8 + 1; ES as usize])
+                .unwrap();
+        }
+        store
+    }
+
+    /// Head (node 1, holding `head_store`) and joining tail (node 2, holding
+    /// `candidate_store`) reconfigured into `[1, 2]` at epoch 2, plus the candidate's
+    /// `CatchUp` burst.
+    fn join_pair(
+        head_store: ExtentStore<MemBackend>,
+        candidate_store: ExtentStore<MemBackend>,
+    ) -> (Replica<MemBackend>, Replica<MemBackend>, Vec<Message>) {
+        let chain = Chain::new(vec![n(1), n(2)], 1);
+        let mut head = Replica::new(n(1), chain, head_store);
+        let mut candidate = Replica::new(n(2), Chain::new(vec![], 0), candidate_store);
+        let joined = Chain::new(vec![n(1), n(2)], 2);
+        head.step(Input::Reconfigure(joined.clone()));
+        let outs = candidate.step(Input::Reconfigure(joined));
+        assert!(candidate.is_verifying());
+        let burst = outs
+            .into_iter()
+            .map(|o| match o {
+                Output::Send { to, msg } => {
+                    assert_eq!(to, n(1));
+                    msg
+                }
+                other => panic!("candidate must only send CatchUp batches, got {other:?}"),
+            })
+            .collect();
+        (head, candidate, burst)
+    }
+
+    fn deliver(head: &mut Replica<MemBackend>, msgs: &[Message]) -> Vec<Output> {
+        msgs.iter()
+            .flat_map(|msg| {
+                head.step(Input::Recv {
+                    from: n(2),
+                    msg: msg.clone(),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_join_verifies_through_bounded_batches() {
+        // More stored extents than one CatchUp message may carry.
+        let count = JOIN_REPORT_BATCH_MAX_EXTENTS as u64 + 40;
+        let (mut head, mut candidate, burst) = join_pair(big_store(count), big_store(count));
+        assert!(
+            burst.len() > 1,
+            "report must be split: {} message(s)",
+            burst.len()
+        );
+        for msg in &burst {
+            let Message::CatchUp { report, .. } = msg else {
+                panic!("burst must be CatchUp batches: {msg:?}");
+            };
+            assert!(
+                report.extents.len() <= JOIN_REPORT_BATCH_MAX_EXTENTS,
+                "batch {} exceeds the cap",
+                report.index
+            );
+        }
+        // No verdict from a partial report, in any arrival order; the last batch
+        // completes verification exactly once.
+        let mut reversed = burst.clone();
+        reversed.reverse();
+        let (last, rest) = reversed.split_last().unwrap();
+        assert!(
+            deliver(&mut head, rest).is_empty(),
+            "partial report must not verify"
+        );
+        assert!(candidate.is_verifying(), "no serving before verification");
+        let outs = deliver(&mut head, std::slice::from_ref(last));
+        assert_eq!(
+            outs,
+            vec![Output::Send {
+                to: n(2),
+                msg: Message::Verified {
+                    epoch: 2,
+                    generation: count,
+                },
+            }]
+        );
+        // A duplicate batch after completion starts no second verdict on its own.
+        assert!(deliver(&mut head, &burst[..1]).is_empty());
+        let Output::Send { msg, .. } = outs.into_iter().next().unwrap() else {
+            unreachable!()
+        };
+        candidate.step(Input::Recv { from: n(1), msg });
+        assert!(!candidate.is_verifying());
+        assert_eq!(
+            candidate.step(Input::Read {
+                offset: 0,
+                len: ES as usize
+            }),
+            vec![Output::ReadDone(Ok(vec![1; ES as usize]))]
+        );
+    }
+
+    #[test]
+    fn divergence_and_corruption_beyond_the_first_batch_are_detected() {
+        let count = JOIN_REPORT_BATCH_MAX_EXTENTS as u64 + 40;
+        let beyond = JOIN_REPORT_BATCH_MAX_EXTENTS as u64 + 10;
+
+        // Same generation and size, different bytes in an extent past the first
+        // batch: only the complete report may answer, and it must be Diverged.
+        // Write the divergent byte as that extent's original write, so generation
+        // and size still match the reference exactly.
+        let mut divergent = ExtentStore::with_extent_size(MemBackend::new(), ES).unwrap();
+        for i in 0..count {
+            let byte = if i == beyond {
+                0xDD
+            } else {
+                (i % 251) as u8 + 1
+            };
+            divergent
+                .write(i * ES as u64, &[byte; ES as usize])
+                .unwrap();
+        }
+        let (mut head, _candidate, burst) = join_pair(big_store(count), divergent);
+        let (last, rest) = burst.split_last().unwrap();
+        assert!(deliver(&mut head, rest).is_empty());
+        assert_eq!(
+            deliver(&mut head, std::slice::from_ref(last)),
+            vec![Output::Send {
+                to: n(2),
+                msg: Message::Diverged {
+                    epoch: 2,
+                    generation: count,
+                },
+            }],
+            "divergent extent beyond the first batch must be caught"
+        );
+
+        // A corrupt candidate extent beyond the first batch is unverifiable, so it
+        // is Diverged too.
+        let mut corrupt = big_store(count);
+        corrupt.backend_mut().blob_mut(ExtentId(beyond)).unwrap()[0] ^= 0xFF;
+        let (mut head, _candidate, burst) = join_pair(big_store(count), corrupt);
+        let outs = deliver(&mut head, &burst);
+        assert!(
+            matches!(
+                outs.as_slice(),
+                [Output::Send {
+                    msg: Message::Diverged { .. },
+                    ..
+                }]
+            ),
+            "corrupt candidate extent beyond the first batch: {outs:?}"
+        );
+
+        // A corrupt reference extent beyond the first batch is the reference's
+        // fault, not the candidate's divergence.
+        let mut bad_head = big_store(count);
+        bad_head.backend_mut().blob_mut(ExtentId(beyond)).unwrap()[0] ^= 0xFF;
+        let (mut head, _candidate, burst) = join_pair(bad_head, big_store(count));
+        assert_eq!(
+            deliver(&mut head, &burst),
+            vec![Output::Fault {
+                error: Error::Corrupt(ExtentId(beyond)),
+            }]
+        );
+    }
+
+    #[test]
+    fn stale_attempt_and_epoch_batches_never_complete_a_verification() {
+        let count = JOIN_REPORT_BATCH_MAX_EXTENTS as u64 + 40;
+
+        // Fresh attempt, same epoch: the first attempt's second batch must not
+        // complete the second attempt.
+        let (mut head, mut candidate, first) = join_pair(big_store(count), big_store(count));
+        assert_eq!(first.len(), 2);
+        assert!(deliver(&mut head, &first[..1]).is_empty());
+        let second: Vec<Message> = candidate
+            .step(Input::Tick)
+            .into_iter()
+            .map(|o| match o {
+                Output::Send { msg, .. } => msg,
+                other => panic!("Tick while verifying must re-ask: {other:?}"),
+            })
+            .collect();
+        assert_eq!(second.len(), 2);
+        assert!(
+            deliver(&mut head, &second[1..]).is_empty(),
+            "second batch of the fresh attempt alone must not verify"
+        );
+        assert!(
+            deliver(&mut head, &first[1..]).is_empty(),
+            "stale attempt batch must not complete the fresh attempt"
+        );
+        let outs = deliver(&mut head, &second[..1]);
+        assert!(
+            matches!(
+                outs.as_slice(),
+                [Output::Send {
+                    msg: Message::Verified { .. },
+                    ..
+                }]
+            ),
+            "the fresh attempt's own batches verify: {outs:?}"
+        );
+
+        // Superseded epoch: a partial epoch-2 report plus the epoch-3 report's
+        // second batch must not verify; the stale batch is rejected by epoch and
+        // only the epoch-3 first batch completes it.
+        let (mut head, mut candidate, epoch2) = join_pair(big_store(count), big_store(count));
+        assert!(deliver(&mut head, &epoch2[..1]).is_empty());
+        let joined = Chain::new(vec![n(1), n(2)], 3);
+        head.step(Input::Reconfigure(joined.clone()));
+        let epoch3: Vec<Message> = candidate
+            .step(Input::Reconfigure(joined))
+            .into_iter()
+            .map(|o| match o {
+                Output::Send { msg, .. } => msg,
+                other => panic!("reconfigure must re-ask: {other:?}"),
+            })
+            .collect();
+        assert_eq!(epoch3.len(), 2);
+        assert!(deliver(&mut head, &epoch3[1..]).is_empty());
+        assert_eq!(
+            deliver(&mut head, &epoch2[..1]),
+            vec![Output::Rejected {
+                epoch: 2,
+                current: 3,
+            }],
+            "partial batches from the superseded epoch must not verify"
+        );
+        let outs = deliver(&mut head, &epoch3[..1]);
+        assert!(
+            matches!(
+                outs.as_slice(),
+                [Output::Send {
+                    msg: Message::Verified { epoch: 3, .. },
+                    ..
+                }]
+            ),
+            "the current epoch's own batches verify: {outs:?}"
+        );
     }
 
     #[test]

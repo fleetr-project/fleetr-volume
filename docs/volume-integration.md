@@ -60,8 +60,11 @@ with a strictly higher epoch (already implemented in `chain.rs`). Rules:
 - **Non-prefix joining replica**: implemented in `chain.rs` / `scrub.rs`
   (fleetr-project/fleetr-volume#19). A replica that gains a predecessor through a
   reconfigure (or recovers with a non-empty store) serves no reads, acks nothing, and
-  forwards no pending writes until its predecessor verifies the `JoinReport` in its
-  `CatchUp` (generation, size, per-extent CRCs) with `scrub::verify_join`: extents the
+  forwards no pending writes until its predecessor verifies its join report
+  (generation, size, per-extent CRCs), sent as a burst of bounded `CatchUp` batches
+  (`scrub::JoinReportBatch`, at most `JOIN_REPORT_BATCH_MAX_EXTENTS` CRCs per message,
+  one attempt id per burst; the predecessor accumulates a single attempt and answers
+  only on the complete report), with `scrub::verify_join`: extents the
   chain changed after the candidate's generation are exempt only because the catch-up
   snapshot replaces them wholesale. A candidate ahead of the chain, or with a differing
   or corrupt non-exempt extent, is told `Diverged`, faults with `Error::Diverged`, and
