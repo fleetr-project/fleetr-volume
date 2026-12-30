@@ -189,16 +189,31 @@ impl Backend for MemBackend {
     }
 }
 
+/// Lookup table for CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320),
+/// generated at compile time: entry `i` is the remainder of byte `i` after
+/// eight reflected polynomial divisions.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320).
-// shortcut: bitwise implementation, no lookup table; revisit if checksumming shows up in profiles.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
@@ -714,6 +729,47 @@ mod tests {
     #[test]
     fn crc32_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// Bitwise reference implementation, kept only to prove the
+    /// table-driven `crc32` is bit-identical to it.
+    fn crc32_bitwise(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        // Empty and short inputs.
+        for data in [&b""[..], b"a", b"ab", b"123456789", b"\x00\xff\x00\xff"] {
+            assert_eq!(crc32(data), crc32_bitwise(data), "len {}", data.len());
+        }
+        // Every single byte value, and all 256 values in sequence.
+        let all: Vec<u8> = (0u16..256).map(|i| i as u8).collect();
+        for &b in &all {
+            assert_eq!(crc32(&[b]), crc32_bitwise(&[b]), "byte {b}");
+        }
+        assert_eq!(crc32(&all), crc32_bitwise(&all));
+        // Seeded pseudo-random inputs of several lengths (xorshift32,
+        // deterministic: no clock or RNG dependency).
+        let mut state = 0x2545_F491u32;
+        let mut next_byte = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        for len in [1usize, 7, 64, 255, 256, 1024, 4097] {
+            let data: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            assert_eq!(crc32(&data), crc32_bitwise(&data), "len {len}");
+        }
     }
 
     #[test]
