@@ -35,7 +35,10 @@
 //! whose bytes may be unchanged); under-reporting is not (a peer would believe it is in sync while
 //! the bytes differ). Dirty entries above `generation()` after such a reopen are legitimate and
 //! are overwritten by the next write that touches the same extent. [`ExtentStore::install`]
-//! follows the same three steps with the target generation. A backend without a record (written
+//! follows the same three steps with the target generation. [`ExtentStore::install_repaired`]
+//! is the exception: it restores bytes the store already accounts for, so it changes no
+//! metadata and appends no delta; a torn repair write is a CRC mismatch the next scrub
+//! pass repairs again. A backend without a record (written
 //! before this record existed) reopens with the derived size, generation 0 and an empty dirty
 //! map, and gets a record on its next write.
 //!
@@ -465,6 +468,34 @@ impl<B: Backend> ExtentStore<B> {
         self.size = self.size.max(size);
         self.append_delta(DELTA_COMMIT, generation, &[]);
         self.maybe_compact();
+        Ok(())
+    }
+
+    /// Installs whole extent payloads as a scrub repair: the payload and its checksum
+    /// replace the stored bytes, but the dirty map, `generation` and `size` are left
+    /// exactly as they were, so a repaired extent keeps the generation of the write
+    /// that produced it and `dirty_since` does not re-report it as newly written.
+    /// Unlike [`Self::install`] there is no generation/size to move to: repair only
+    /// restores bytes the store already accounts for. A payload whose length is not
+    /// `extent_size` is `Error::Corrupt` and nothing changes. No intent/commit delta
+    /// is appended, because no metadata changes; a crash that tears the payload write
+    /// leaves a CRC mismatch that the next scrub pass finds and repairs again.
+    pub fn install_repaired(&mut self, extents: Vec<(ExtentId, Vec<u8>)>) -> Result<(), Error> {
+        if let Some((id, _)) = extents
+            .iter()
+            .find(|(_, p)| p.len() != self.extent_size as usize)
+        {
+            return Err(Error::Corrupt(*id));
+        }
+        // Persist the current size/generation/dirty map first if no base record
+        // exists yet (legacy backend): repairing a never-written extent must not
+        // extend the size a reopen would derive from the stored extent list.
+        self.ensure_base();
+        for (id, mut payload) in extents {
+            let crc = crc32(&payload);
+            payload.extend_from_slice(&crc.to_le_bytes());
+            self.backend.write(id, payload);
+        }
         Ok(())
     }
 

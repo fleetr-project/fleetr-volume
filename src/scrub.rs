@@ -379,9 +379,9 @@ pub struct RepairOutcome {
 
 /// Sans-IO repair driver: plans with [`plan_repairs`] (at most `limit` repairs, so the
 /// planner's rate limit and safety rules apply unchanged), fetches each chosen source
-/// extent through `fetch`, and installs it into the target's store in `stores` at the
-/// target's own generation and size, the same install path as [`apply_repair`], so
-/// repair never moves a target's write sequence.
+/// extent through `fetch`, and installs it into the target's store in `stores` via
+/// [`ExtentStore::install_repaired`], the same repair path as [`apply_repair`], so
+/// repair never moves a target's write sequence or dirty set.
 ///
 /// `fetch(source, extent)` is the caller's transport: it must return the source's
 /// verified payload for that extent (for example `ExtentStore::read_extent` on the
@@ -428,13 +428,8 @@ where
             outcome.deferred += 1;
             continue;
         }
-        let installed = fetch(repair.source, repair.extent).and_then(|payload| {
-            target.install(
-                target.generation(),
-                target.size(),
-                vec![(repair.extent, payload)],
-            )
-        });
+        let installed = fetch(repair.source, repair.extent)
+            .and_then(|payload| target.install_repaired(vec![(repair.extent, payload)]));
         match installed {
             Ok(()) => outcome.repaired.push(repair),
             Err(error) => outcome.failed.push((repair, error)),
@@ -444,19 +439,18 @@ where
 }
 
 /// Executes one repair between two stores: reads the verified payload from `source` and
-/// installs it into `target` at the target's own generation and size, so repair never
-/// moves the target's write sequence. If the source extent is itself corrupt the error is
-/// returned and the target is left unchanged.
-// shortcut: install() marks the repaired extent dirty at the target generation, so a later
-// dirty_since(generation - 1) re-ships it to peers; that is harmless over-reporting, revisit
-// if repair traffic ever needs to be distinguished from writes.
+/// installs it into `target` via [`ExtentStore::install_repaired`], so repair moves
+/// neither the target's write sequence nor its dirty set: the repaired extent keeps the
+/// generation of the write that produced it and is not re-shipped to peers as if newly
+/// written. If the source extent is itself corrupt the error is returned and the target
+/// is left unchanged.
 pub fn apply_repair<S: Backend, T: Backend>(
     source: &ExtentStore<S>,
     target: &mut ExtentStore<T>,
     extent: ExtentId,
 ) -> Result<(), Error> {
     let payload = source.read_extent(extent)?;
-    target.install(target.generation(), target.size(), vec![(extent, payload)])
+    target.install_repaired(vec![(extent, payload)])
 }
 
 /// Plain-data locality signal for one replica, for scheduler scoring.
@@ -597,6 +591,92 @@ mod tests {
             Err(Error::Corrupt(ExtentId(0)))
         );
         assert_eq!(target.read(0, 8), Err(Error::Corrupt(ExtentId(0))));
+    }
+
+    #[test]
+    fn repair_does_not_mark_the_repaired_extent_dirty() {
+        // Extents 0, 1, 2 were written at generations 1, 2, 3; then extent 2 is
+        // genuinely rewritten at generation 4 and extent 1 rots. Repairing extent 1
+        // must not make it look written at generation 4: dirty_since(3) lists the
+        // genuinely written extent 2 only, so the repaired extent is not re-shipped
+        // to peers as if it were a write.
+        let source = store_with(3);
+        let mut target = store_with(3);
+        target.write(16, &[9; 8]).unwrap(); // generation 4, extent 2
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[3] ^= 0xFF;
+        assert_eq!(target.dirty_since(3), vec![ExtentId(2)]);
+
+        apply_repair(&source, &mut target, ExtentId(1)).unwrap();
+        assert_eq!(
+            target.dirty_since(3),
+            vec![ExtentId(2)],
+            "a repaired extent must not appear dirty; a written one still does"
+        );
+        // Byte-identical to the source, scrub-clean, and neither the store
+        // generation/size nor the extent's own generation moved.
+        assert_eq!(target.read(8, 8).unwrap(), source.read(8, 8).unwrap());
+        assert_eq!(scan_batch(&target, None, 100).0, vec![]);
+        assert_eq!(target.generation(), 4);
+        assert_eq!(target.size(), 24);
+        assert_eq!(target.extent_generation(ExtentId(1)), 2);
+
+        // The batch driver takes the same repair path: repairing extent 0 (written
+        // at generation 1) does not add it to dirty_since(3) either.
+        target.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let reports = vec![
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, BTreeSet::from([ExtentId(0)])),
+        ];
+        let fetched = payloads(&source, &[0]);
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, extent| {
+            fetched.get(&extent).cloned().ok_or(Error::Corrupt(extent))
+        });
+        assert_eq!(outcome.repaired.len(), 1);
+        let target = &stores[&NodeId(2)];
+        assert_eq!(target.dirty_since(3), vec![ExtentId(2)]);
+        assert_eq!(target.read(0, 8).unwrap(), vec![1; 8]);
+        assert_eq!(target.extent_generation(ExtentId(0)), 1);
+
+        // The repair appended no metadata delta, so a reopen sees the same dirty
+        // set and the repaired bytes.
+        let reopened = ExtentStore::with_extent_size(target.backend().clone(), 8).unwrap();
+        assert_eq!(reopened.dirty_since(3), vec![ExtentId(2)]);
+        assert_eq!(reopened.generation(), 4);
+        assert_eq!(reopened.read(0, 24).unwrap(), target.read(0, 24).unwrap());
+    }
+
+    #[test]
+    fn failed_repair_leaves_payload_and_dirty_set_unchanged() {
+        // Corrupt source: apply_repair errors before touching the target.
+        let mut source = store_with(3);
+        let mut target = store_with(3);
+        target.write(16, &[9; 8]).unwrap(); // generation 4, extent 2
+        source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 1;
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 2;
+        let dirty_before = target.dirty_since(0);
+        assert_eq!(
+            apply_repair(&source, &mut target, ExtentId(1)),
+            Err(Error::Corrupt(ExtentId(1)))
+        );
+        assert_eq!(target.read(8, 8), Err(Error::Corrupt(ExtentId(1))));
+        assert_eq!(target.dirty_since(0), dirty_before);
+        assert_eq!(target.generation(), 4);
+
+        // Wrong-length payload from the transport: the driver reports the repair
+        // failed and the target's payload and dirty set are unchanged.
+        let reports = vec![
+            report(1, 4, &[], &[(0, 1), (1, 2), (2, 4)]),
+            report(2, 4, &[1], &[(0, 1), (1, 2), (2, 4)]),
+        ];
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| Ok(vec![0; 3]));
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].1, Error::Corrupt(ExtentId(1)));
+        let target = &stores[&NodeId(2)];
+        assert_eq!(target.read(8, 8), Err(Error::Corrupt(ExtentId(1))));
+        assert_eq!(target.dirty_since(0), dirty_before);
+        assert_eq!(target.generation(), 4);
     }
 
     #[test]
