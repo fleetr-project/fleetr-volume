@@ -106,14 +106,20 @@ rejoining behind, or an operator request. Safety rules (implemented and tested):
 - A corrupt extent is never a repair source, and the source payload is CRC-verified on
   read, so a source that rots between planning and copying fails the repair and leaves
   the target unchanged.
-- A source must be at a generation at least as new as the target. Repairing from a
-  stale copy could overwrite newer data, so a lagging healthy replica is not used; the
-  extent is reported `unrepairable` for now and becomes repairable after catch-up.
-  (shortcut: generation is compared per volume, not per extent; per-extent generations
-  exist in the dirty map and can refine this if stale-source deferrals prove common.)
-- Source choice is deterministic (newest generation, lowest node id on ties), so any
-  coordinator recomputing from the same reports plans the same repairs — no split-brain
-  double repair beyond harmless duplicate copies of identical bytes.
+- A source's generation for the corrupt extent itself must be at least as new as the
+  target's generation for that extent. Each `ReplicaReport` carries the per-extent
+  generations from the store's dirty map (one entry per stored extent; a never-written
+  extent is generation 0), so a replica that lags overall but is current for the
+  corrupt extent is a usable source, while a replica ahead overall but behind on that
+  extent is not: repairing from a stale copy could overwrite newer data, so the extent
+  is reported `unrepairable` for now and becomes repairable after catch-up. The report
+  cannot be trimmed to the corrupt extents alone, because a healthy replica reports
+  without knowing which extents are corrupt elsewhere; hypothesis: one entry per
+  stored extent is acceptable while the report stays controller-local plain data, and
+  a wire format for it would need batching like the join report.
+- Source choice is deterministic (newest extent generation, lowest node id on ties), so
+  any coordinator recomputing from the same reports plans the same repairs — no
+  split-brain double repair beyond harmless duplicate copies of identical bytes.
 - Rate limiting is the caller's `limit` per plan; excess repairs are counted as
   `deferred`, never dropped silently, and unrepairable extents are always listed so a
   human sees data that exists on no healthy replica.

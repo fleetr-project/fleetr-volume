@@ -45,8 +45,8 @@
 
 use crate::extent::{Backend, Error, ExtentId, ExtentStore};
 use crate::scrub::{
-    join_report, join_report_batches, scan_batch, verify_join, JoinReport, JoinReportBatch,
-    ReplicaReport, JOIN_REPORT_BATCH_MAX_EXTENTS,
+    join_report, join_report_batches, scan_batch, scrub_report, verify_join, JoinReport,
+    JoinReportBatch, ReplicaReport, JOIN_REPORT_BATCH_MAX_EXTENTS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -185,7 +185,8 @@ pub enum Output {
     },
     /// A background scrub pass over every stored extent completed; the report lists
     /// exactly the extents whose CRC failed during the pass (never silently repaired or
-    /// hidden) at the store generation when the pass completed. Feed it to
+    /// hidden) at the store generation when the pass completed, with each stored
+    /// extent's own last-write generation for per-extent repair planning. Feed it to
     /// [`crate::scrub::plan_repairs`] together with the other replicas' reports.
     // shortcut: the replica drives its own scrub cadence now, but cross-replica repair
     // scheduling and the extent-fetch transport in the integration repo remain unwired
@@ -341,11 +342,11 @@ impl<B: Backend> Replica<B> {
             cursor.is_none_or(|c| !self.store.backend().list().into_iter().any(|id| id > c));
         if complete {
             self.scrub_cursor = None;
-            out.push(Output::ScrubReport(ReplicaReport {
-                node: self.id,
-                generation: self.store.generation(),
-                corrupt: std::mem::take(&mut self.scrub_corrupt),
-            }));
+            out.push(Output::ScrubReport(scrub_report(
+                self.id,
+                &self.store,
+                std::mem::take(&mut self.scrub_corrupt),
+            )));
         } else {
             self.scrub_cursor = cursor;
         }
@@ -2036,6 +2037,14 @@ mod tests {
             vec![Output::ScrubReport(ReplicaReport {
                 node: n(1),
                 generation: 5,
+                // Extent i was written at generation i + 1 (filled_store).
+                extent_generations: BTreeMap::from([
+                    (ExtentId(0), 1),
+                    (ExtentId(1), 2),
+                    (ExtentId(2), 3),
+                    (ExtentId(3), 4),
+                    (ExtentId(4), 5),
+                ]),
                 corrupt: BTreeSet::from([ExtentId(3)]),
             })]
         );
@@ -2043,6 +2052,29 @@ mod tests {
         // The next tick starts a fresh pass from the beginning.
         assert!(r.step(Input::Tick).is_empty());
         assert_eq!(r.scrub_cursor(), Some(ExtentId(1)));
+    }
+
+    #[test]
+    fn scrub_report_carries_per_extent_generations() {
+        // Extent 0 written at generation 1, extent 1 at 2, extent 0 rewritten at 3:
+        // the emitted report must carry each extent's own last-write generation, not
+        // the store's overall generation (3) for both, so repair planning can compare
+        // per extent. This fails if the report drops or flattens the generations.
+        let chain = Chain::new(vec![n(1)], 1);
+        let mut store = filled_store(2);
+        store.write(0, &[9; ES as usize]).unwrap();
+        store.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+        let mut r = Replica::new(n(1), chain, store);
+        r.set_scrub_budget_bytes(u64::MAX);
+        assert_eq!(
+            r.step(Input::Tick),
+            vec![Output::ScrubReport(ReplicaReport {
+                node: n(1),
+                generation: 3,
+                extent_generations: BTreeMap::from([(ExtentId(0), 3), (ExtentId(1), 2)]),
+                corrupt: BTreeSet::from([ExtentId(1)]),
+            })]
+        );
     }
 
     #[test]
@@ -2108,6 +2140,11 @@ mod tests {
             vec![Output::ScrubReport(ReplicaReport {
                 node: n(1),
                 generation: 3,
+                extent_generations: BTreeMap::from([
+                    (ExtentId(0), 1),
+                    (ExtentId(1), 2),
+                    (ExtentId(2), 3),
+                ]),
                 corrupt: BTreeSet::from([ExtentId(2)]),
             })]
         );
