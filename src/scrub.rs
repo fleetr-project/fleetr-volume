@@ -10,10 +10,14 @@
 //!
 //! Repair safety rules, in order:
 //! * a corrupt extent is never served and never used as a repair source;
-//! * a source must be at a generation at least as new as the target, so repair can never
-//!   overwrite newer data with a stale copy (a lagging source is deferred, not used);
-//! * among eligible sources the newest generation wins, ties break on the lowest node id,
-//!   so every coordinator computing the plan from the same reports gets the same plan.
+//! * a source's generation for the corrupt extent itself must be at least as new as the
+//!   target's generation for that extent, so repair can never overwrite newer data with
+//!   a stale copy. The comparison is per extent, not per volume: a replica that lags
+//!   overall but is current for this extent is a usable source, and a replica ahead
+//!   overall but behind on this extent is not;
+//! * among eligible sources the newest extent generation wins, ties break on the lowest
+//!   node id, so every coordinator computing the plan from the same reports gets the
+//!   same plan.
 //!
 //! [`LocalityHint`] is the plain-data signal this crate exposes for scheduler scoring:
 //! where healthy, current replicas live. It carries no scheduler dependency.
@@ -63,6 +67,20 @@ pub struct ReplicaReport {
     pub node: NodeId,
     /// Store generation (write sequence number) at scrub time.
     pub generation: u64,
+    /// Generation of the last write that touched each stored extent (the store's
+    /// dirty map, restricted to stored extents). A never-written extent is absent
+    /// and has generation 0 (see [`ReplicaReport::extent_generation`]).
+    ///
+    /// Size bound: one entry per stored extent, so a report grows with the volume's
+    /// stored extent count. It cannot be trimmed to the corrupt extents alone: a
+    /// healthy replica emits its report without knowing which extents are corrupt
+    /// on other replicas, and repair planning needs this replica's generation for
+    /// exactly those extents. Hypothesis: this is acceptable while the report stays
+    /// controller-local plain data (the chain replica hands it to the controller in
+    /// process, like [`JoinReport`]'s per-extent CRCs); if a report ever crosses the
+    /// network it needs batching like [`JoinReportBatch`]. Verify by checking where
+    /// `Output::ScrubReport` is consumed before adding a wire format for it.
+    pub extent_generations: BTreeMap<ExtentId, u64>,
     /// Extents whose CRC failed verification.
     pub corrupt: BTreeSet<ExtentId>,
 }
@@ -70,6 +88,27 @@ pub struct ReplicaReport {
 impl ReplicaReport {
     pub fn is_healthy(&self) -> bool {
         self.corrupt.is_empty()
+    }
+
+    /// Generation of the last write that touched `extent` on this replica; 0 for a
+    /// never-written extent (absent from [`Self::extent_generations`]).
+    pub fn extent_generation(&self, extent: ExtentId) -> u64 {
+        self.extent_generations.get(&extent).copied().unwrap_or(0)
+    }
+}
+
+/// Builds the [`ReplicaReport`] for a replica's store after a scrub pass found
+/// `corrupt` extents corrupt. Pure: it only reads the store.
+pub fn scrub_report<B: Backend>(
+    node: NodeId,
+    store: &ExtentStore<B>,
+    corrupt: BTreeSet<ExtentId>,
+) -> ReplicaReport {
+    ReplicaReport {
+        node,
+        generation: store.generation(),
+        extent_generations: store.extent_generations(),
+        corrupt,
     }
 }
 
@@ -261,8 +300,9 @@ pub struct RepairPlan {
     /// Repairs to execute now, at most the caller's limit, ordered by (target, extent).
     pub repairs: Vec<Repair>,
     /// Corrupt extents with no eligible source: every replica holding them is corrupt, or
-    /// every healthy copy is older than the target. These need a human or a later re-plan
-    /// after catch-up; they are never silently dropped from the plan.
+    /// every healthy copy's generation for that extent is older than the target's. These
+    /// need a human or a later re-plan after catch-up; they are never silently dropped
+    /// from the plan.
     pub unrepairable: Vec<(NodeId, ExtentId)>,
     /// Repairs that were plannable but exceeded the rate limit; re-plan to get them.
     pub deferred: usize,
@@ -271,24 +311,35 @@ pub struct RepairPlan {
 /// Plans repairs for every corrupt extent in `reports`, emitting at most `limit` repairs.
 /// Deterministic: targets and extents are visited in ascending order and source choice
 /// breaks ties on node id, independent of the order of `reports`.
+///
+/// Source eligibility compares generations for the corrupt extent itself, not the
+/// replicas' overall generations: a source is eligible iff it is not corrupt on the
+/// extent and its extent generation is at least the target's extent generation, so a
+/// replica behind overall but current for this extent can repair it, and a replica
+/// ahead overall but behind on this extent cannot. Among eligible sources the newest
+/// extent generation wins, lowest node id on ties.
 pub fn plan_repairs(reports: &[ReplicaReport], limit: usize) -> RepairPlan {
     let mut sorted: Vec<&ReplicaReport> = reports.iter().collect();
     sorted.sort_by_key(|r| r.node);
     let mut plan = RepairPlan::default();
     for target in &sorted {
         for &extent in &target.corrupt {
-            // Eligible source: another replica, not corrupt on this extent, at a
-            // generation at least as new as the target. Newest wins; lowest node id
-            // breaks ties (sorted order + strict `>` keeps the first, i.e. lowest id).
+            let target_generation = target.extent_generation(extent);
+            // Eligible source: another replica, not corrupt on this extent, whose
+            // generation for this extent is at least the target's. Newest extent
+            // generation wins; lowest node id breaks ties (sorted order + strict
+            // `>` keeps the first, i.e. lowest id).
             let mut source: Option<&ReplicaReport> = None;
             for cand in &sorted {
                 if cand.node == target.node
                     || cand.corrupt.contains(&extent)
-                    || cand.generation < target.generation
+                    || cand.extent_generation(extent) < target_generation
                 {
                     continue;
                 }
-                if source.is_none_or(|s| cand.generation > s.generation) {
+                if source
+                    .is_none_or(|s| cand.extent_generation(extent) > s.extent_generation(extent))
+                {
                     source = Some(cand);
                 }
             }
@@ -319,9 +370,10 @@ pub struct RepairOutcome {
     /// target store rejected); the target extent is unchanged and still corrupt.
     pub failed: Vec<(Repair, Error)>,
     /// Repairs not attempted in this call: those beyond the rate limit, and those whose
-    /// target store has advanced past the chosen source's reported generation since the
-    /// reports were taken, so applying them could overwrite newer data with a stale
-    /// copy. Re-plan from fresh reports to get them.
+    /// target extent's generation in its store has advanced past the chosen source's
+    /// reported generation for that extent since the reports were taken, so applying
+    /// them could overwrite newer data with a stale copy. Re-plan from fresh reports
+    /// to get them.
     pub deferred: usize,
 }
 
@@ -339,10 +391,12 @@ pub struct RepairOutcome {
 /// still run. A planned repair whose target is absent from `stores` is reported
 /// unrepairable for this call rather than dropped.
 ///
-/// Staleness is re-checked at apply time, not only at plan time: if a target store's
-/// generation has moved past the chosen source's reported generation since the reports
-/// were taken, that repair is deferred instead of applied, so a stale copy can never
-/// overwrite newer data.
+/// Staleness is re-checked at apply time, not only at plan time, with the same
+/// per-extent comparison the planner used: if the target store's generation for the
+/// corrupt extent has moved past the chosen source's reported generation for that
+/// extent since the reports were taken, that repair is deferred instead of applied,
+/// so a stale copy can never overwrite newer data. Writes to other extents advancing
+/// the target's overall generation do not defer the repair.
 pub fn drive_repairs<B: Backend, F>(
     reports: &[ReplicaReport],
     limit: usize,
@@ -353,8 +407,8 @@ where
     F: FnMut(NodeId, ExtentId) -> Result<Vec<u8>, Error>,
 {
     let plan = plan_repairs(reports, limit);
-    let generations: BTreeMap<NodeId, u64> =
-        reports.iter().map(|r| (r.node, r.generation)).collect();
+    let reports_by_node: BTreeMap<NodeId, &ReplicaReport> =
+        reports.iter().map(|r| (r.node, r)).collect();
     let mut outcome = RepairOutcome {
         unrepairable: plan.unrepairable,
         deferred: plan.deferred,
@@ -365,12 +419,12 @@ where
             outcome.unrepairable.push((repair.target, repair.extent));
             continue;
         };
-        // The planner already required source generation >= target report generation;
-        // re-check against the store as it is now, in case it advanced since the report.
-        if generations
-            .get(&repair.source)
-            .is_some_and(|&source_generation| target.generation() > source_generation)
-        {
+        // The planner already required the source's extent generation to be at least
+        // the target report's; re-check against the target store as it is now, in
+        // case that extent was rewritten since the report.
+        if reports_by_node.get(&repair.source).is_some_and(|source| {
+            target.extent_generation(repair.extent) > source.extent_generation(repair.extent)
+        }) {
             outcome.deferred += 1;
             continue;
         }
@@ -456,10 +510,21 @@ mod tests {
         s
     }
 
-    fn report(node: u64, generation: u64, corrupt: &[u64]) -> ReplicaReport {
+    /// Synthetic report: overall `generation`, `corrupt` extents, and per-extent
+    /// generations as `(extent, generation)` pairs (absent extents are generation 0).
+    fn report(
+        node: u64,
+        generation: u64,
+        corrupt: &[u64],
+        extent_generations: &[(u64, u64)],
+    ) -> ReplicaReport {
         ReplicaReport {
             node: NodeId(node),
             generation,
+            extent_generations: extent_generations
+                .iter()
+                .map(|&(extent, generation)| (ExtentId(extent), generation))
+                .collect(),
             corrupt: corrupt.iter().map(|&i| ExtentId(i)).collect(),
         }
     }
@@ -496,12 +561,8 @@ mod tests {
 
         let (corrupt, _) = scan_batch(&target, None, 100);
         let reports = vec![
-            report(1, source.generation(), &[]),
-            ReplicaReport {
-                node: NodeId(2),
-                generation: target.generation(),
-                corrupt: corrupt.into_iter().collect(),
-            },
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, corrupt.into_iter().collect()),
         ];
         let plan = plan_repairs(&reports, 10);
         assert_eq!(
@@ -540,9 +601,14 @@ mod tests {
 
     #[test]
     fn planner_never_uses_a_stale_or_corrupt_source() {
-        // Node 2 is corrupt on extent 0 at generation 10; node 1 is healthy but stale
-        // (generation 9), node 3 is current but also corrupt on extent 0.
-        let reports = vec![report(1, 9, &[]), report(2, 10, &[0]), report(3, 10, &[0])];
+        // Node 2 is corrupt on extent 0, last written at generation 10; node 1 is
+        // healthy but its extent 0 is stale (generation 9), node 3 is current on
+        // extent 0 but also corrupt on it.
+        let reports = vec![
+            report(1, 9, &[], &[(0, 9)]),
+            report(2, 10, &[0], &[(0, 10)]),
+            report(3, 10, &[0], &[(0, 10)]),
+        ];
         let plan = plan_repairs(&reports, 10);
         assert!(
             plan.repairs.is_empty(),
@@ -552,8 +618,12 @@ mod tests {
             plan.unrepairable,
             vec![(NodeId(2), ExtentId(0)), (NodeId(3), ExtentId(0))]
         );
-        // Once node 1 catches up it becomes the source for both.
-        let reports = vec![report(1, 10, &[]), report(2, 10, &[0]), report(3, 10, &[0])];
+        // Once node 1 catches up on extent 0 it becomes the source for both.
+        let reports = vec![
+            report(1, 10, &[], &[(0, 10)]),
+            report(2, 10, &[0], &[(0, 10)]),
+            report(3, 10, &[0], &[(0, 10)]),
+        ];
         let plan = plan_repairs(&reports, 10);
         assert_eq!(plan.repairs.len(), 2);
         assert!(plan.repairs.iter().all(|r| r.source == NodeId(1)));
@@ -562,8 +632,16 @@ mod tests {
     #[test]
     fn planner_is_deterministic_and_rate_limited() {
         // Report order must not change the plan; newest source wins, ties by node id.
-        let a = vec![report(3, 7, &[1, 0]), report(1, 7, &[]), report(2, 8, &[])];
-        let b = vec![report(2, 8, &[]), report(3, 7, &[0, 1]), report(1, 7, &[])];
+        let a = vec![
+            report(3, 7, &[1, 0], &[(0, 7), (1, 6)]),
+            report(1, 7, &[], &[(0, 7), (1, 7)]),
+            report(2, 8, &[], &[(0, 8), (1, 8)]),
+        ];
+        let b = vec![
+            report(2, 8, &[], &[(0, 8), (1, 8)]),
+            report(3, 7, &[0, 1], &[(0, 7), (1, 6)]),
+            report(1, 7, &[], &[(0, 7), (1, 7)]),
+        ];
         assert_eq!(plan_repairs(&a, 10), plan_repairs(&b, 10));
         let plan = plan_repairs(&a, 10);
         assert!(plan.repairs.iter().all(|r| r.source == NodeId(2)));
@@ -573,6 +651,71 @@ mod tests {
         );
         // Rate limit defers the rest instead of dropping them.
         let limited = plan_repairs(&a, 1);
+        assert_eq!(limited.repairs.len(), 1);
+        assert_eq!(limited.deferred, 1);
+        assert!(limited.unrepairable.is_empty());
+    }
+
+    #[test]
+    fn planner_compares_per_extent_generations_not_overall() {
+        // Behind overall but current for the corrupt extent: node 2 (overall 10) is
+        // corrupt on extent 0, last written at generation 4; node 1 lags overall (6)
+        // because it missed later writes to other extents, but its extent 0 is at
+        // generation 4, so it can repair node 2. Node 3 is ahead of node 1 overall
+        // (9) yet behind on extent 0 (3), so it must not be chosen. Comparing overall
+        // generations (the old implementation) would defer this as unrepairable.
+        let reports = vec![
+            report(1, 6, &[], &[(0, 4)]),
+            report(2, 10, &[0], &[(0, 4)]),
+            report(3, 9, &[], &[(0, 3)]),
+        ];
+        let plan = plan_repairs(&reports, 10);
+        assert_eq!(
+            plan.repairs,
+            vec![Repair {
+                target: NodeId(2),
+                source: NodeId(1),
+                extent: ExtentId(0)
+            }]
+        );
+        assert!(plan.unrepairable.is_empty() && plan.deferred == 0);
+
+        // Ahead overall but behind on the extent: node 1 (overall 10) never received
+        // the generation-5 write to extent 0 that node 2 (overall 5, corrupt on
+        // extent 0) holds, so its copy is stale for this extent and must never be
+        // used, even though it is the only healthy copy. Comparing overall
+        // generations would wrongly repair from it.
+        let reports = vec![report(1, 10, &[], &[(0, 3)]), report(2, 5, &[0], &[(0, 5)])];
+        let plan = plan_repairs(&reports, 10);
+        assert!(
+            plan.repairs.is_empty(),
+            "a source stale on the extent must not be used: {plan:?}"
+        );
+        assert_eq!(plan.unrepairable, vec![(NodeId(2), ExtentId(0))]);
+        assert_eq!(plan.deferred, 0);
+
+        // A never-written extent is generation 0: a healthy replica that never wrote
+        // extent 0 cannot repair a target whose extent 0 was written, however far
+        // ahead overall it is.
+        let reports = vec![report(1, 10, &[], &[]), report(2, 5, &[0], &[(0, 5)])];
+        let plan = plan_repairs(&reports, 10);
+        assert!(plan.repairs.is_empty());
+        assert_eq!(plan.unrepairable, vec![(NodeId(2), ExtentId(0))]);
+
+        // Tie-breaking is by extent generation, then lowest node id, not by overall
+        // generation: nodes 1 and 2 both hold extents 0 and 1 at generation 5, node 2
+        // is far ahead overall, but node 1 (lowest id) wins both repairs. The rate
+        // limit still defers the excess instead of dropping it.
+        let reports = vec![
+            report(1, 6, &[], &[(0, 5), (1, 5)]),
+            report(2, 20, &[], &[(0, 5), (1, 5)]),
+            report(9, 10, &[0, 1], &[(0, 4), (1, 4)]),
+        ];
+        let plan = plan_repairs(&reports, 10);
+        assert_eq!(plan.repairs.len(), 2);
+        assert!(plan.repairs.iter().all(|r| r.source == NodeId(1)));
+        assert!(plan.unrepairable.is_empty() && plan.deferred == 0);
+        let limited = plan_repairs(&reports, 1);
         assert_eq!(limited.repairs.len(), 1);
         assert_eq!(limited.deferred, 1);
         assert!(limited.unrepairable.is_empty());
@@ -726,8 +869,8 @@ mod tests {
         target.backend_mut().blob_mut(ExtentId(1)).unwrap()[3] ^= 0xFF;
         let generation = target.generation();
         let reports = vec![
-            report(1, source.generation(), &[]),
-            report(2, target.generation(), &[1]),
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, BTreeSet::from([ExtentId(1)])),
         ];
         let mut stores = BTreeMap::from([(NodeId(1), source), (NodeId(2), target)]);
         let mut calls = Vec::new();
@@ -756,13 +899,17 @@ mod tests {
 
     #[test]
     fn driver_defers_a_stale_source_and_reports_the_extent_unrepairable() {
-        // The only healthy copy is a generation behind the corrupt target: using it
-        // could overwrite newer data, so nothing is fetched or applied.
-        let mut target = store_with(3);
+        // The only healthy copy is behind on the corrupt extent itself: the source's
+        // extent 0 is at generation 1, the target rewrote extent 0 at generation 3
+        // before it rotted. Using the stale copy could overwrite newer data, so
+        // nothing is fetched or applied.
+        let source = store_with(2);
+        let mut target = store_with(2);
+        target.write(0, &[9; 8]).unwrap(); // generation 3, extent 0
         target.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
         let reports = vec![
-            report(1, target.generation() - 1, &[]),
-            report(2, target.generation(), &[0]),
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, BTreeSet::from([ExtentId(0)])),
         ];
         let mut stores = BTreeMap::from([(NodeId(2), target)]);
         let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
@@ -775,18 +922,51 @@ mod tests {
             Err(Error::Corrupt(ExtentId(0)))
         );
 
-        // Same guard at apply time: the reports were current, but the target store
-        // advanced past the source's generation before the driver ran.
+        // Apply-time guard is per extent too: the reports were current, then the
+        // target wrote a different extent, advancing its overall generation past the
+        // source's. The corrupt extent itself is unchanged, so the repair still
+        // proceeds; the old overall-generation guard would have deferred it.
+        let source = store_with(3);
+        let fetched = payloads(&source, &[0, 1, 2]);
         let mut target = store_with(3);
         target.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
         let reports = vec![
-            report(1, target.generation(), &[]),
-            report(2, target.generation(), &[1]),
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, BTreeSet::from([ExtentId(1)])),
         ];
-        target.write(16, &[9; 8]).unwrap(); // generation now ahead of the source
+        target.write(16, &[9; 8]).unwrap(); // generation 4, extent 2 only
+        let mut stores = BTreeMap::from([(NodeId(2), target)]);
+        let outcome = drive_repairs(&reports, 10, &mut stores, |_, extent| {
+            fetched.get(&extent).cloned().ok_or(Error::Corrupt(extent))
+        });
+        assert_eq!(
+            outcome.repaired,
+            vec![Repair {
+                target: NodeId(2),
+                source: NodeId(1),
+                extent: ExtentId(1)
+            }]
+        );
+        assert_eq!(outcome.deferred, 0);
+        assert_eq!(stores[&NodeId(2)].read(8, 8).unwrap(), vec![2; 8]);
+
+        // But if the corrupt extent itself advanced past the source's reported
+        // extent generation since the reports (a newer copy was installed, then
+        // rotted again), the planned repair is deferred and never fetched.
+        let source = store_with(3);
+        let mut target = store_with(3);
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+        let reports = vec![
+            scrub_report(NodeId(1), &source, BTreeSet::new()),
+            scrub_report(NodeId(2), &target, BTreeSet::from([ExtentId(1)])),
+        ];
+        target
+            .install(4, 24, vec![(ExtentId(1), vec![7; 8])])
+            .unwrap(); // extent 1 now at generation 4
+        target.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
         let mut stores = BTreeMap::from([(NodeId(2), target)]);
         let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
-            panic!("a source the target has outrun must never be fetched")
+            panic!("a source the target extent has outrun must never be fetched")
         });
         assert!(outcome.repaired.is_empty() && outcome.unrepairable.is_empty());
         assert_eq!(outcome.deferred, 1);
@@ -809,7 +989,11 @@ mod tests {
             stores.insert(NodeId(id), s);
         }
         stores.insert(NodeId(3), source);
-        let reports = vec![report(1, 2, &[0]), report(2, 2, &[0]), report(3, 2, &[])];
+        let reports = vec![
+            report(1, 2, &[0], &[(0, 1), (1, 2)]),
+            report(2, 2, &[0], &[(0, 1), (1, 2)]),
+            report(3, 2, &[], &[(0, 1), (1, 2)]),
+        ];
         let mut calls = Vec::new();
         let outcome = drive_repairs(&reports, 10, &mut stores, |node, extent| {
             calls.push(node);
@@ -824,7 +1008,10 @@ mod tests {
 
         // With no healthy copy at all, nothing is fetched and both extents are
         // reported unrepairable instead of being silently dropped.
-        let reports = vec![report(1, 2, &[0]), report(2, 2, &[0])];
+        let reports = vec![
+            report(1, 2, &[0], &[(0, 1), (1, 2)]),
+            report(2, 2, &[0], &[(0, 1), (1, 2)]),
+        ];
         let outcome = drive_repairs(&reports, 10, &mut stores, |_, _| {
             panic!("a corrupt extent must never be a repair source")
         });
@@ -843,7 +1030,10 @@ mod tests {
         for id in [0, 2] {
             target.backend_mut().blob_mut(ExtentId(id)).unwrap()[0] ^= 0xFF;
         }
-        let reports = vec![report(1, 3, &[]), report(2, 3, &[0, 2])];
+        let reports = vec![
+            report(1, 3, &[], &[(0, 1), (1, 2), (2, 3)]),
+            report(2, 3, &[0, 2], &[(0, 1), (1, 2), (2, 3)]),
+        ];
         let mut stores = BTreeMap::from([(NodeId(2), target)]);
 
         // Limit 1: one repair lands, the other is deferred, not dropped.
@@ -858,7 +1048,10 @@ mod tests {
         );
 
         // A fetch failure is surfaced with its repair and changes nothing.
-        let reports = vec![report(1, 3, &[]), report(2, 3, &[2])];
+        let reports = vec![
+            report(1, 3, &[], &[(0, 1), (1, 2), (2, 3)]),
+            report(2, 3, &[2], &[(0, 1), (1, 2), (2, 3)]),
+        ];
         let outcome = drive_repairs(&reports, 10, &mut stores, |_, extent| {
             Err(Error::Corrupt(extent))
         });
@@ -935,10 +1128,10 @@ mod tests {
     #[test]
     fn locality_hints_rank_healthy_current_first_and_corrupt_last() {
         let reports = vec![
-            report(1, 10, &[0]), // corrupt
-            report(2, 8, &[]),   // healthy, lag 2
-            report(3, 10, &[]),  // healthy, current
-            report(4, 10, &[]),  // healthy, current, higher id
+            report(1, 10, &[0], &[(0, 10)]), // corrupt
+            report(2, 8, &[], &[]),          // healthy, lag 2
+            report(3, 10, &[], &[]),         // healthy, current
+            report(4, 10, &[], &[]),         // healthy, current, higher id
         ];
         let hints = locality_hints(&reports);
         assert_eq!(
@@ -951,7 +1144,7 @@ mod tests {
         assert_eq!(hints[2].lag, 2);
         // No reports, no hints; extreme lag floors at 1, still above corrupt.
         assert!(locality_hints(&[]).is_empty());
-        let far = locality_hints(&[report(1, 0, &[]), report(2, 10_000, &[])]);
+        let far = locality_hints(&[report(1, 0, &[], &[]), report(2, 10_000, &[], &[])]);
         assert_eq!(far[1].score(), 1);
     }
 }

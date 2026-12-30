@@ -405,6 +405,25 @@ impl<B: Backend> ExtentStore<B> {
             .collect()
     }
 
+    /// Generation of the last write (or install) that touched `id`, from the dirty map.
+    /// A never-written extent has generation 0, as does a stored extent with no dirty
+    /// entry (a legacy backend written before the metadata record existed).
+    pub fn extent_generation(&self, id: ExtentId) -> u64 {
+        self.dirty.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Per-extent generations of every stored extent, for repair planning: one entry
+    /// per stored extent, so the map grows with the volume's stored extent count.
+    /// Never-written extents are absent and read as generation 0 (see
+    /// [`Self::extent_generation`]).
+    pub fn extent_generations(&self) -> BTreeMap<ExtentId, u64> {
+        self.backend
+            .list()
+            .into_iter()
+            .map(|id| (id, self.extent_generation(id)))
+            .collect()
+    }
+
     /// Returns the verified payload of one extent (all zeros if never written). Used to ship
     /// extents to a lagging replica.
     pub fn read_extent(&self, id: ExtentId) -> Result<Vec<u8>, Error> {
@@ -748,6 +767,27 @@ mod tests {
         s.read(0, 8).unwrap();
         s.write(0, &[]).unwrap();
         assert_eq!(s.generation(), g);
+    }
+
+    #[test]
+    fn extent_generations_track_each_extents_last_write() {
+        let mut s = store(8);
+        // Never-written extents are generation 0 and absent from the map.
+        assert_eq!(s.extent_generation(ExtentId(0)), 0);
+        assert!(s.extent_generations().is_empty());
+        s.write(0, &[1; 8]).unwrap(); // gen 1: extent 0
+        s.write(8, &[2; 8]).unwrap(); // gen 2: extent 1
+        s.write(0, &[3; 8]).unwrap(); // gen 3: extent 0 again
+        assert_eq!(s.generation(), 3);
+        // Each extent keeps its own last-write generation, not the store's overall
+        // generation: extent 1 was not touched by the gen-3 write.
+        assert_eq!(s.extent_generation(ExtentId(0)), 3);
+        assert_eq!(s.extent_generation(ExtentId(1)), 2);
+        assert_eq!(s.extent_generation(ExtentId(2)), 0);
+        assert_eq!(
+            s.extent_generations(),
+            BTreeMap::from([(ExtentId(0), 3), (ExtentId(1), 2)])
+        );
     }
 
     #[test]
