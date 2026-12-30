@@ -1134,10 +1134,14 @@ mod tests {
         s.write(0, &[2; 8]).unwrap();
         let gen = s.generation();
         assert!(!s.backend().read_meta_deltas().is_empty());
-        // Tear the commit delta: flip a byte in the last record.
+        // Tear the commit delta: flip a generation byte in the last record (33 bytes:
+        // magic 4, kind 1, generation 8, size 8, count 8, CRC 4, so generation starts at
+        // n - 28). The framing stays valid, so only the CRC check can reject the record;
+        // flipping a count byte instead would stop replay on length alone and would not
+        // exercise the checksum.
         let mut b = s.backend().clone();
         let n = b.meta_deltas_mut().len();
-        b.meta_deltas_mut()[n - 6] ^= 0xFF;
+        b.meta_deltas_mut()[n - 28] ^= 0xFF;
         let mut r = ExtentStore::with_extent_size(b, 8).unwrap();
         // The commit is ignored (previous generation), but the intent still reports the
         // touched extent dirty, so nothing acknowledged is missing from the dirty map.
