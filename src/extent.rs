@@ -48,10 +48,13 @@ use std::fmt;
 /// Default extent size: 1 MiB.
 pub const DEFAULT_EXTENT_SIZE: u32 = 1 << 20;
 
-/// Maximum length of a single `read`.
-// shortcut: reads are materialised into one Vec, so a fixed cap keeps allocation bounded; revisit
-// when callers need larger ranges (switch to a streaming/iterator read API).
+/// Maximum length of a single `read`. Larger ranges go through
+/// [`ExtentStore::read_chunks`], which yields bounded chunks instead of one capped `Vec`.
 pub const MAX_READ_LEN: usize = 64 << 20;
+
+/// Default chunk length yielded by [`ExtentStore::read_chunks`] when the caller does not
+/// pick one via [`ExtentStore::read_chunks_with`].
+pub const READ_CHUNK_LEN: usize = 1 << 20;
 
 /// Identifier of an extent: its index inside the volume (`offset / extent_size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -540,12 +543,19 @@ impl<B: Backend> ExtentStore<B> {
 
     /// Reads `len` bytes at `offset`; unwritten ranges inside `size()` read as zeros. A length
     /// above [`MAX_READ_LEN`], or a range that ends beyond `size()` (or overflows `u64`), is
-    /// `Error::OutOfRange`, so the result buffer is always bounded by `MAX_READ_LEN`.
+    /// `Error::OutOfRange`, so the result buffer is always bounded by `MAX_READ_LEN`. For a
+    /// larger range use [`ExtentStore::read_chunks`].
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         let end = offset.checked_add(len as u64).ok_or(Error::OutOfRange)?;
         if len > MAX_READ_LEN || end > self.size {
             return Err(Error::OutOfRange);
         }
+        self.read_range(offset, len)
+    }
+
+    /// Reads exactly `len` bytes at `offset`, which the caller has already range-checked.
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        let end = offset + len as u64;
         let es = u64::from(self.extent_size);
         let mut out = Vec::with_capacity(len);
         let mut pos = offset;
@@ -559,7 +569,89 @@ impl<B: Backend> ExtentStore<B> {
         }
         Ok(out)
     }
+
+    /// Streams `len` bytes at `offset` as an iterator of chunks of at most [`READ_CHUNK_LEN`]
+    /// bytes, in order, so a range larger than [`MAX_READ_LEN`] never materialises as one
+    /// `Vec`. See [`ExtentStore::read_chunks_with`] for the error semantics.
+    pub fn read_chunks(&self, offset: u64, len: u64) -> Result<ReadChunks<'_, B>, Error> {
+        self.read_chunks_with(offset, len, READ_CHUNK_LEN)
+    }
+
+    /// Like [`ExtentStore::read_chunks`] with a caller-chosen chunk bound. `chunk_len` is
+    /// clamped to `1..=MAX_READ_LEN`, so every yielded chunk is bounded by the parameter (or
+    /// [`MAX_READ_LEN`]), never by `len`.
+    ///
+    /// Error semantics match [`ExtentStore::read`], adapted to streaming: a range that ends
+    /// beyond `size()` (a short read at the end of the volume) or overflows `u64` is
+    /// `Error::OutOfRange` up front, before any chunk is yielded, exactly as `read` rejects
+    /// it; unwritten ranges inside `size()` read as zeros. A corrupt extent inside the range
+    /// yields `Err(Error::Corrupt(id))` as an item -- the same error `read` returns for that
+    /// range -- after the chunks before it, and the iterator ends there (later `next` calls
+    /// return `None`). Unlike `read`, chunks before the corrupt extent have already been
+    /// handed out, so a caller that needs all-or-nothing must buffer or use `read`.
+    pub fn read_chunks_with(
+        &self,
+        offset: u64,
+        len: u64,
+        chunk_len: usize,
+    ) -> Result<ReadChunks<'_, B>, Error> {
+        let end = offset.checked_add(len).ok_or(Error::OutOfRange)?;
+        if end > self.size {
+            return Err(Error::OutOfRange);
+        }
+        Ok(ReadChunks {
+            store: self,
+            pos: offset,
+            end,
+            chunk_len: chunk_len.clamp(1, MAX_READ_LEN),
+            done: false,
+        })
+    }
 }
+
+/// Iterator over the bounded chunks of one range, from [`ExtentStore::read_chunks`].
+/// Yields `Ok(chunk)` items of at most the chunk bound in order, or one final
+/// `Err(Error::Corrupt(id))` item if an extent in the range is corrupt.
+#[derive(Debug)]
+pub struct ReadChunks<'a, B: Backend> {
+    store: &'a ExtentStore<B>,
+    pos: u64,
+    end: u64,
+    chunk_len: usize,
+    done: bool,
+}
+
+impl<B: Backend> Iterator for ReadChunks<'_, B> {
+    type Item = Result<Vec<u8>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.pos >= self.end {
+            return None;
+        }
+        let take = (self.chunk_len as u64).min(self.end - self.pos) as usize;
+        match self.store.read_range(self.pos, take) {
+            Ok(chunk) => {
+                self.pos += take as u64;
+                Some(Ok(chunk))
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done || self.pos >= self.end {
+            return (0, Some(0));
+        }
+        let chunks = (self.end - self.pos).div_ceil(self.chunk_len as u64);
+        // An error can end the iterator early, so the lower bound is one item.
+        (1, usize::try_from(chunks).ok())
+    }
+}
+
+impl<B: Backend> std::iter::FusedIterator for ReadChunks<'_, B> {}
 
 #[cfg(test)]
 mod tests {
@@ -656,6 +748,64 @@ mod tests {
         s.read(0, 8).unwrap();
         s.write(0, &[]).unwrap();
         assert_eq!(s.generation(), g);
+    }
+
+    #[test]
+    fn read_chunks_reassembles_across_extents_within_the_bound() {
+        let mut s = store(8);
+        let data: Vec<u8> = (0..100u8).collect();
+        s.write(3, &data).unwrap(); // spans extents 0..=12, unwritten head reads as zeros
+                                    // Chunk bound smaller than an extent, and one spanning several extents: both
+                                    // reassemble byte-identically and never exceed the bound.
+        for chunk_len in [5usize, 30] {
+            let chunks: Vec<Vec<u8>> = s
+                .read_chunks_with(0, 103, chunk_len)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(chunks.iter().all(|c| c.len() <= chunk_len), "{chunk_len}");
+            assert_eq!(chunks.len(), 103usize.div_ceil(chunk_len));
+            let mut joined = chunks.concat();
+            assert_eq!(joined.split_off(3), data);
+            assert_eq!(joined, vec![0; 3]);
+        }
+        // A range larger than MAX_READ_LEN streams in bounded chunks (sparse: no big data).
+        let mut sparse = store(1 << 20);
+        sparse.write(MAX_READ_LEN as u64 + 16, &[7]).unwrap();
+        let mut total = 0u64;
+        for chunk in sparse.read_chunks(0, MAX_READ_LEN as u64 + 17).unwrap() {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() <= READ_CHUNK_LEN);
+            total += chunk.len() as u64;
+        }
+        assert_eq!(total, MAX_READ_LEN as u64 + 17);
+        assert_eq!(sparse.read(0, MAX_READ_LEN + 1), Err(Error::OutOfRange));
+    }
+
+    #[test]
+    fn read_chunks_matches_read_error_semantics() {
+        let mut s = store(8);
+        s.write(0, &[1; 24]).unwrap();
+        // Out-of-range and overflow are rejected up front, like `read`.
+        assert!(matches!(
+            s.read_chunks_with(18, 7, 4),
+            Err(Error::OutOfRange)
+        ));
+        assert!(matches!(
+            s.read_chunks_with(u64::MAX, 2, 4),
+            Err(Error::OutOfRange)
+        ));
+        // An empty range at the end of the volume yields nothing.
+        assert_eq!(s.read_chunks_with(24, 0, 4).unwrap().count(), 0);
+        // A corrupt extent surfaces the same error kind as `read`, after the good chunks,
+        // and the iterator then ends.
+        s.backend_mut().blob_mut(ExtentId(1)).unwrap()[3] ^= 0xFF;
+        assert_eq!(s.read(0, 24), Err(Error::Corrupt(ExtentId(1))));
+        let mut it = s.read_chunks_with(0, 24, 8).unwrap();
+        assert_eq!(it.next(), Some(Ok(vec![1; 8])));
+        assert_eq!(it.next(), Some(Err(Error::Corrupt(ExtentId(1)))));
+        assert_eq!(it.next(), None);
+        assert_eq!(it.next(), None);
     }
 
     #[test]
