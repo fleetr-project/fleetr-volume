@@ -86,6 +86,52 @@ pub struct JoinReport {
     pub extents: Vec<(ExtentId, Option<u32>)>,
 }
 
+/// Maximum number of extent CRCs in one [`JoinReportBatch`], so a join-verification
+/// message stays bounded no matter how many extents the volume holds. At roughly
+/// 16 bytes per entry on the wire this keeps a batch near 2 KiB.
+pub const JOIN_REPORT_BATCH_MAX_EXTENTS: usize = 128;
+
+/// One bounded slice of a [`JoinReport`], as sent in-band during chain join
+/// verification: the report header (repeated in every batch, so batches can arrive in
+/// any order) plus at most [`JOIN_REPORT_BATCH_MAX_EXTENTS`] extent CRCs. `attempt`
+/// identifies one report burst from the candidate: batches from different attempts
+/// must never be combined, because they may describe different store states. `index`
+/// is this batch's position in `0..batches`; every batch except the last carries
+/// exactly [`JOIN_REPORT_BATCH_MAX_EXTENTS`] extents, and the batches together carry
+/// `total_extents` extents (an empty store sends one empty batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinReportBatch {
+    pub node: NodeId,
+    pub generation: u64,
+    pub size: u64,
+    pub extent_size: u32,
+    pub attempt: u64,
+    pub index: u64,
+    pub batches: u64,
+    pub total_extents: u64,
+    pub extents: Vec<(ExtentId, Option<u32>)>,
+}
+
+impl JoinReportBatch {
+    /// Number of batches a report of `total_extents` extents is split into.
+    pub fn batch_count(total_extents: u64) -> u64 {
+        total_extents
+            .div_ceil(JOIN_REPORT_BATCH_MAX_EXTENTS as u64)
+            .max(1)
+    }
+
+    /// Number of extents batch `index` of a `total_extents` report must carry, or
+    /// `None` when `index` is out of range.
+    pub fn expected_extents(total_extents: u64, index: u64) -> Option<usize> {
+        if index >= Self::batch_count(total_extents) {
+            return None;
+        }
+        let start = index * JOIN_REPORT_BATCH_MAX_EXTENTS as u64;
+        let remaining = total_extents.saturating_sub(start);
+        Some(remaining.min(JOIN_REPORT_BATCH_MAX_EXTENTS as u64) as usize)
+    }
+}
+
 /// Builds the [`JoinReport`] for a replica's store. Pure: it only reads the store.
 pub fn join_report<B: Backend>(node: NodeId, store: &ExtentStore<B>) -> JoinReport {
     let extents = store
@@ -104,6 +150,44 @@ pub fn join_report<B: Backend>(node: NodeId, store: &ExtentStore<B>) -> JoinRepo
         extent_size: store.extent_size(),
         extents,
     }
+}
+
+/// Splits a replica's join report into bounded [`JoinReportBatch`]es for one
+/// verification `attempt`, in ascending extent order. Every batch describes the same
+/// store state (this call reads the store once), so the receiver may accumulate them
+/// in any arrival order and reassemble the equivalent [`JoinReport`]. Pure: it only
+/// reads the store.
+pub fn join_report_batches<B: Backend>(
+    node: NodeId,
+    store: &ExtentStore<B>,
+    attempt: u64,
+) -> Vec<JoinReportBatch> {
+    let ids = store.backend().list();
+    let total_extents = ids.len() as u64;
+    let batches = JoinReportBatch::batch_count(total_extents);
+    (0..batches)
+        .map(|index| {
+            let start = index as usize * JOIN_REPORT_BATCH_MAX_EXTENTS;
+            let end = (start + JOIN_REPORT_BATCH_MAX_EXTENTS).min(ids.len());
+            JoinReportBatch {
+                node,
+                generation: store.generation(),
+                size: store.size(),
+                extent_size: store.extent_size(),
+                attempt,
+                index,
+                batches,
+                total_extents,
+                extents: ids[start..end]
+                    .iter()
+                    .map(|&id| {
+                        let crc = store.read_extent(id).ok().map(|payload| crc32(&payload));
+                        (id, crc)
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 /// Verifies that `candidate` is empty or a prefix of the history `reference` holds, so it
@@ -367,7 +451,7 @@ mod tests {
     fn store_with(extents: u64) -> ExtentStore<MemBackend> {
         let mut s = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
         for i in 0..extents {
-            s.write(i * 8, &[i as u8 + 1; 8]).unwrap();
+            s.write(i * 8, &[(i as u8).wrapping_add(1); 8]).unwrap();
         }
         s
     }
@@ -801,6 +885,51 @@ mod tests {
             panic!("nothing to install into, so nothing to fetch")
         });
         assert_eq!(outcome.unrepairable, vec![(NodeId(2), ExtentId(2))]);
+    }
+
+    #[test]
+    fn join_report_batches_are_bounded_and_reassemble_to_the_full_report() {
+        // More extents than one batch may carry, plus a partial last batch.
+        let count = JOIN_REPORT_BATCH_MAX_EXTENTS as u64 * 2 + 7;
+        let store = store_with(count);
+        let batches = join_report_batches(NodeId(2), &store, 42);
+        assert_eq!(batches.len(), 3);
+        for (i, batch) in batches.iter().enumerate() {
+            assert!(
+                batch.extents.len() <= JOIN_REPORT_BATCH_MAX_EXTENTS,
+                "batch {i} exceeds the cap"
+            );
+            assert_eq!(batch.attempt, 42);
+            assert_eq!(batch.index, i as u64);
+            assert_eq!(batch.batches, 3);
+            assert_eq!(batch.total_extents, count);
+            assert_eq!(
+                JoinReportBatch::expected_extents(count, i as u64),
+                Some(batch.extents.len())
+            );
+        }
+        assert_eq!(JoinReportBatch::expected_extents(count, 3), None);
+        // Reassembled in any order, the batches are exactly the full report: this
+        // fails if batching drops, duplicates, or reorders an extent's CRC.
+        let full = join_report(NodeId(2), &store);
+        let mut reassembled: Vec<(ExtentId, Option<u32>)> = batches
+            .iter()
+            .rev()
+            .flat_map(|b| b.extents.iter().copied())
+            .collect();
+        reassembled.sort_by_key(|(id, _)| *id);
+        assert_eq!(reassembled, full.extents);
+        assert!(batches
+            .iter()
+            .all(|b| b.generation == full.generation && b.size == full.size));
+
+        // An empty store still sends exactly one (empty) batch, so the receiver can
+        // tell a complete empty report from a lost one.
+        let empty = ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap();
+        let batches = join_report_batches(NodeId(2), &empty, 1);
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].extents.is_empty());
+        assert_eq!(batches[0].total_extents, 0);
     }
 
     #[test]
