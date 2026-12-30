@@ -41,6 +41,15 @@ impl Backend for Disk {
     fn write_meta(&mut self, bytes: Vec<u8>) {
         self.0.borrow_mut().write_meta(bytes)
     }
+    fn read_meta_deltas(&self) -> Vec<u8> {
+        self.0.borrow().read_meta_deltas()
+    }
+    fn append_meta_delta(&mut self, bytes: Vec<u8>) {
+        self.0.borrow_mut().append_meta_delta(bytes)
+    }
+    fn truncate_meta_deltas(&mut self, len: usize) {
+        self.0.borrow_mut().truncate_meta_deltas(len)
+    }
 }
 
 /// What the client observes, shared by all wrappers (outputs other than `Send`).

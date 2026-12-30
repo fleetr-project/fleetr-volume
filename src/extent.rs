@@ -7,18 +7,27 @@
 //!
 //! # Durable metadata
 //!
-//! Besides extents, the backend holds one metadata record (a separate slot, [`Backend::read_meta`]
-//! / [`Backend::write_meta`], so it can never collide with a user extent id): magic `FXM1`,
-//! extent size, logical size, generation and the dirty map (extent -> generation of its last
-//! write), followed by a CRC-32 of everything before it. A corrupt or mismatching record is
-//! [`Error::CorruptMeta`] on open, never a silent reset to generation 0.
+//! Besides extents, the backend holds durable metadata in two slots that can never collide with
+//! a user extent id: a base record ([`Backend::read_meta`] / [`Backend::write_meta`]: magic
+//! `FXM1`, extent size, logical size, generation and the dirty map (extent -> generation of its
+//! last write), followed by a CRC-32 of everything before it) and an append-only delta log
+//! ([`Backend::read_meta_deltas`] / [`Backend::append_meta_delta`]) of small framed, CRC-checked
+//! records applied on top of the base on open. A corrupt or mismatching base record is
+//! [`Error::CorruptMeta`] on open, never a silent reset to generation 0. A torn tail delta (a
+//! partial or CRC-failing final record, as a power cut mid-append leaves) is ignored and
+//! truncated on open, so later appends stay reachable; replay stops at the first bad record.
+//! When the delta log grows past the base record's size it is compacted: the base record is
+//! rewritten with the current state first and the log truncated second, so a crash between the
+//! two replays the old deltas over the new base, which is a no-op because replay only ever takes
+//! the maximum generation per extent and the maximum `size`/`generation`. A write therefore
+//! persists O(touched extents) metadata bytes, plus an amortised share of compaction.
 //!
 //! Crash-consistency contract: a write is three durable steps, in this order:
 //!
-//! 1. **Intent record**: the metadata record is rewritten with the touched extents marked dirty at
-//!    `generation + 1`, while `size` and `generation` keep their previous values.
+//! 1. **Intent delta**: appended with the touched extents marked dirty at `generation + 1`, while
+//!    `size` and `generation` keep their previous values.
 //! 2. The extents themselves.
-//! 3. The **final record** with the new `size` and `generation`.
+//! 3. The **commit delta** with the new `size` and `generation`.
 //!
 //! A crash after step 1 or 2 reopens with the previous `size` and `generation` (they never run
 //! ahead of the data), but `dirty_since(previous_generation)` already lists every extent the
@@ -30,9 +39,8 @@
 //! before this record existed) reopens with the derived size, generation 0 and an empty dirty
 //! map, and gets a record on its next write.
 //!
-//! Cost: one extra metadata record write per write; shortcut: not merged with step 3 because the
-//! intent must be durable before the first extent byte changes; revisit with a real on-disk
-//! backend (a single journal append could carry both).
+//! Cost: two small delta appends per write; shortcut: not merged into one because the intent
+//! must be durable before the first extent byte changes; revisit with a real on-disk backend.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -95,6 +103,14 @@ pub trait Backend {
     fn read_meta(&self) -> Option<Vec<u8>>;
     /// Replaces the metadata record. Must not affect extents.
     fn write_meta(&mut self, bytes: Vec<u8>);
+    /// Returns the whole metadata delta log (concatenated delta records), empty if none.
+    fn read_meta_deltas(&self) -> Vec<u8>;
+    /// Appends one delta record to the metadata delta log. Must not affect extents or the
+    /// metadata record. A power cut mid-append may leave a torn tail, which open ignores.
+    fn append_meta_delta(&mut self, bytes: Vec<u8>);
+    /// Truncates the metadata delta log to `len` bytes (`len` never exceeds its current
+    /// length). Used to drop a torn tail on open and to clear the log after compaction.
+    fn truncate_meta_deltas(&mut self, len: usize);
 }
 
 /// Deterministic in-memory backend.
@@ -102,6 +118,7 @@ pub trait Backend {
 pub struct MemBackend {
     extents: BTreeMap<ExtentId, Vec<u8>>,
     meta: Option<Vec<u8>>,
+    meta_deltas: Vec<u8>,
 }
 
 impl MemBackend {
@@ -119,9 +136,16 @@ impl MemBackend {
         self.meta.as_mut()
     }
 
-    /// Test hook: drops the metadata record, as in a backend written before it existed.
+    /// Test hook: mutable access to the metadata delta log, used to simulate a torn tail.
+    pub fn meta_deltas_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.meta_deltas
+    }
+
+    /// Test hook: drops the metadata record and delta log, as in a backend written before
+    /// either existed.
     pub fn clear_meta(&mut self) {
         self.meta = None;
+        self.meta_deltas.clear();
     }
 }
 
@@ -144,6 +168,18 @@ impl Backend for MemBackend {
 
     fn write_meta(&mut self, bytes: Vec<u8>) {
         self.meta = Some(bytes);
+    }
+
+    fn read_meta_deltas(&self) -> Vec<u8> {
+        self.meta_deltas.clone()
+    }
+
+    fn append_meta_delta(&mut self, bytes: Vec<u8>) {
+        self.meta_deltas.extend_from_slice(&bytes);
+    }
+
+    fn truncate_meta_deltas(&mut self, len: usize) {
+        self.meta_deltas.truncate(len);
     }
 }
 
@@ -208,6 +244,74 @@ fn decode_meta(raw: &[u8], extent_size: u32) -> Result<Meta, Error> {
     Ok((size, generation, dirty))
 }
 
+const DELTA_MAGIC: &[u8; 4] = b"FXD1";
+const DELTA_INTENT: u8 = 1;
+const DELTA_COMMIT: u8 = 2;
+/// Fixed part of a delta record: magic, kind, generation, size, id count and CRC.
+const DELTA_FIXED_LEN: usize = 33;
+
+fn encode_delta(kind: u8, generation: u64, size: u64, ids: &[ExtentId]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(DELTA_FIXED_LEN + ids.len() * 8);
+    v.extend_from_slice(DELTA_MAGIC);
+    v.push(kind);
+    v.extend_from_slice(&generation.to_le_bytes());
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+    for id in ids {
+        v.extend_from_slice(&id.0.to_le_bytes());
+    }
+    let crc = crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// Replays delta records over `(size, generation, dirty)` and returns the length of the valid
+/// prefix. Replay stops at the first incomplete or CRC-failing record (a torn tail); everything
+/// from there on is ignored. Applying a record only ever raises values (per-extent generation,
+/// and for commits `size`/`generation`), so replaying deltas already folded into the base record
+/// by an interrupted compaction changes nothing.
+fn replay_deltas(
+    raw: &[u8],
+    size: &mut u64,
+    generation: &mut u64,
+    dirty: &mut BTreeMap<ExtentId, u64>,
+) -> usize {
+    let mut at = 0;
+    while raw.len() - at >= DELTA_FIXED_LEN {
+        let rec = &raw[at..];
+        if &rec[..4] != DELTA_MAGIC || !matches!(rec[4], DELTA_INTENT | DELTA_COMMIT) {
+            break;
+        }
+        let u64_at = |i: usize| u64::from_le_bytes(rec[i..i + 8].try_into().expect("8 bytes"));
+        let (gen, rec_size, count) = (u64_at(5), u64_at(13), u64_at(21));
+        let Some(total) = count
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(DELTA_FIXED_LEN as u64))
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            break;
+        };
+        if rec.len() < total {
+            break;
+        }
+        let (body, crc) = rec[..total].split_at(total - 4);
+        if crc32(body) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
+            break;
+        }
+        for i in 0..count as usize {
+            let id = ExtentId(u64_at(29 + i * 8));
+            let entry = dirty.entry(id).or_insert(gen);
+            *entry = (*entry).max(gen);
+        }
+        if rec[4] == DELTA_COMMIT {
+            *generation = (*generation).max(gen);
+            *size = (*size).max(rec_size);
+        }
+        at += total;
+    }
+    at
+}
+
 /// An extent-based volume on top of a [`Backend`].
 #[derive(Debug)]
 pub struct ExtentStore<B: Backend> {
@@ -215,10 +319,13 @@ pub struct ExtentStore<B: Backend> {
     extent_size: u32,
     size: u64,
     generation: u64,
-    /// Generation of the last write that touched each extent.
-    // shortcut: the whole dirty map is re-serialised on every write (O(dirty extents)); revisit
-    // when volumes are large enough for that to show up (switch to an append-only delta log).
+    /// Generation of the last write that touched each extent. Persisted as the base record plus
+    /// intent/commit deltas, never re-serialised whole per write.
     dirty: BTreeMap<ExtentId, u64>,
+    /// Length of the durable base record, or `None` if none was ever written.
+    base_len: Option<usize>,
+    /// Length of the durable delta log's valid prefix.
+    delta_len: usize,
 }
 
 impl<B: Backend> ExtentStore<B> {
@@ -228,12 +335,15 @@ impl<B: Backend> ExtentStore<B> {
     }
 
     /// Creates a store with a custom extent size.
-    pub fn with_extent_size(backend: B, extent_size: u32) -> Result<Self, Error> {
+    pub fn with_extent_size(mut backend: B, extent_size: u32) -> Result<Self, Error> {
         if extent_size == 0 {
             return Err(Error::InvalidExtentSize);
         }
-        let (size, generation, dirty) = match backend.read_meta() {
-            Some(raw) => decode_meta(&raw, extent_size)?,
+        let (mut size, mut generation, mut dirty, base_len) = match backend.read_meta() {
+            Some(raw) => {
+                let (size, generation, dirty) = decode_meta(&raw, extent_size)?;
+                (size, generation, dirty, Some(raw.len()))
+            }
             None => {
                 // Legacy backend without a record: extent-aligned upper bound of the highest
                 // stored extent, saturating at `u64::MAX` for the topmost extents.
@@ -241,15 +351,23 @@ impl<B: Backend> ExtentStore<B> {
                     id.0.saturating_add(1)
                         .saturating_mul(u64::from(extent_size))
                 });
-                (size, 0, BTreeMap::new())
+                (size, 0, BTreeMap::new(), None)
             }
         };
+        let deltas = backend.read_meta_deltas();
+        let valid = replay_deltas(&deltas, &mut size, &mut generation, &mut dirty);
+        if valid < deltas.len() {
+            // Drop the torn tail so future appends are not stranded behind it.
+            backend.truncate_meta_deltas(valid);
+        }
         Ok(Self {
             backend,
             extent_size,
             size,
             generation,
             dirty,
+            base_len,
+            delta_len: valid,
         })
     }
 
@@ -308,12 +426,14 @@ impl<B: Backend> ExtentStore<B> {
         {
             return Err(Error::Corrupt(*id));
         }
-        // Intent record first: the touched extents are dirty at `generation` before any extent byte
-        // changes, while the durable size and generation stay at their previous values.
-        for (id, _) in &extents {
+        // Intent delta first: the touched extents are dirty at `generation` before any extent
+        // byte changes, while the durable size and generation stay at their previous values.
+        self.ensure_base();
+        let ids: Vec<ExtentId> = extents.iter().map(|(id, _)| *id).collect();
+        for id in &ids {
             self.dirty.insert(*id, generation);
         }
-        self.persist_meta();
+        self.append_delta(DELTA_INTENT, generation, &ids);
         for (id, mut payload) in extents {
             let crc = crc32(&payload);
             payload.extend_from_slice(&crc.to_le_bytes());
@@ -321,13 +441,40 @@ impl<B: Backend> ExtentStore<B> {
         }
         self.generation = generation;
         self.size = self.size.max(size);
-        self.persist_meta();
+        self.append_delta(DELTA_COMMIT, generation, &[]);
+        self.maybe_compact();
         Ok(())
     }
 
-    fn persist_meta(&mut self) {
-        let raw = encode_meta(self.extent_size, self.size, self.generation, &self.dirty);
-        self.backend.write_meta(raw);
+    /// Writes the base record if none exists yet, so a crash during the first write reopens
+    /// with the exact previous size/generation instead of the legacy derived size. The dirty
+    /// map folded in here was itself built from delta bytes, so this stays amortised O(1) per
+    /// delta byte.
+    fn ensure_base(&mut self) {
+        if self.base_len.is_none() {
+            let raw = encode_meta(self.extent_size, self.size, self.generation, &self.dirty);
+            self.base_len = Some(raw.len());
+            self.backend.write_meta(raw);
+        }
+    }
+
+    fn append_delta(&mut self, kind: u8, generation: u64, ids: &[ExtentId]) {
+        let raw = encode_delta(kind, generation, self.size, ids);
+        self.delta_len += raw.len();
+        self.backend.append_meta_delta(raw);
+    }
+
+    /// Folds the delta log back into the base record once it outgrows the base, keeping replay
+    /// bounded. Base first, truncate second: a crash in between replays the old deltas over
+    /// the new base, which `replay_deltas` makes a no-op.
+    fn maybe_compact(&mut self) {
+        if self.delta_len > self.base_len.unwrap_or(36) {
+            let raw = encode_meta(self.extent_size, self.size, self.generation, &self.dirty);
+            self.base_len = Some(raw.len());
+            self.backend.write_meta(raw);
+            self.backend.truncate_meta_deltas(0);
+            self.delta_len = 0;
+        }
     }
 
     /// Loads and verifies an extent payload; a never-written extent is all zeros.
@@ -372,11 +519,13 @@ impl<B: Backend> ExtentStore<B> {
             pos += take as u64;
         }
         let next = self.generation + 1;
-        // Intent record first (see the module's crash-consistency contract).
-        for (id, _) in &pending {
+        // Intent delta first (see the module's crash-consistency contract).
+        self.ensure_base();
+        let ids: Vec<ExtentId> = pending.iter().map(|(id, _)| *id).collect();
+        for id in &ids {
             self.dirty.insert(*id, next);
         }
-        self.persist_meta();
+        self.append_delta(DELTA_INTENT, next, &ids);
         for (id, mut payload) in pending {
             let crc = crc32(&payload);
             payload.extend_from_slice(&crc.to_le_bytes());
@@ -384,7 +533,8 @@ impl<B: Backend> ExtentStore<B> {
         }
         self.generation = next;
         self.size = self.size.max(end);
-        self.persist_meta();
+        self.append_delta(DELTA_COMMIT, next, &[]);
+        self.maybe_compact();
         Ok(())
     }
 
@@ -675,6 +825,21 @@ mod tests {
                 self.inner.write_meta(bytes);
             }
         }
+        fn read_meta_deltas(&self) -> Vec<u8> {
+            self.inner.read_meta_deltas()
+        }
+        fn append_meta_delta(&mut self, bytes: Vec<u8>) {
+            if self.budget > 0 {
+                self.budget -= 1;
+                self.inner.append_meta_delta(bytes);
+            }
+        }
+        fn truncate_meta_deltas(&mut self, len: usize) {
+            if self.budget > 0 {
+                self.budget -= 1;
+                self.inner.truncate_meta_deltas(len);
+            }
+        }
     }
 
     /// Runs `op` on a store prepared by `setup`, cutting power after every possible number of
@@ -873,5 +1038,139 @@ mod tests {
             ExtentStore::with_extent_size(s.backend().clone(), 16).unwrap_err(),
             Error::CorruptMeta
         );
+    }
+
+    /// Backend counting metadata bytes written (base record + delta appends), to prove a
+    /// write's metadata cost does not grow with the dirty map.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemBackend,
+        meta_bytes: usize,
+    }
+
+    impl Backend for Counting {
+        fn read(&self, id: ExtentId) -> Option<Vec<u8>> {
+            self.inner.read(id)
+        }
+        fn write(&mut self, id: ExtentId, bytes: Vec<u8>) {
+            self.inner.write(id, bytes)
+        }
+        fn list(&self) -> Vec<ExtentId> {
+            self.inner.list()
+        }
+        fn read_meta(&self) -> Option<Vec<u8>> {
+            self.inner.read_meta()
+        }
+        fn write_meta(&mut self, bytes: Vec<u8>) {
+            self.meta_bytes += bytes.len();
+            self.inner.write_meta(bytes)
+        }
+        fn read_meta_deltas(&self) -> Vec<u8> {
+            self.inner.read_meta_deltas()
+        }
+        fn append_meta_delta(&mut self, bytes: Vec<u8>) {
+            self.meta_bytes += bytes.len();
+            self.inner.append_meta_delta(bytes)
+        }
+        fn truncate_meta_deltas(&mut self, len: usize) {
+            self.inner.truncate_meta_deltas(len)
+        }
+    }
+
+    #[test]
+    fn metadata_bytes_per_write_do_not_grow_with_the_dirty_map() {
+        // 200 single-extent writes to distinct extents: the dirty map grows to 200 entries.
+        // Re-serialising it per write would cost ~2 * sum(36 + 16n) ~= 650k metadata bytes;
+        // intent+commit deltas plus amortised compaction stay a small constant per write.
+        let mut s = ExtentStore::with_extent_size(Counting::default(), 8).unwrap();
+        for i in 0..200u64 {
+            s.write(i * 8, &[1; 8]).unwrap();
+        }
+        assert_eq!(s.dirty_since(0).len(), 200);
+        assert!(
+            s.backend().meta_bytes <= 200 * 256,
+            "metadata bytes {} for 200 writes",
+            s.backend().meta_bytes
+        );
+        // Compaction keeps the delta log bounded by the base record after every write.
+        let base = s.backend().inner.read_meta().unwrap().len();
+        assert!(s.backend().inner.read_meta_deltas().len() <= base);
+    }
+
+    #[test]
+    fn reopen_after_every_write_prefix_recovers_exact_state() {
+        let mut s = store(8);
+        let mut expect_dirty: Vec<ExtentId> = Vec::new();
+        for i in 0..40u64 {
+            // Alternate fresh extents and overwrites so deltas and compaction both engage.
+            let at = if i % 3 == 2 { 0 } else { i * 8 };
+            s.write(at, &[i as u8; 8]).unwrap();
+            if !expect_dirty.contains(&ExtentId(at / 8)) {
+                expect_dirty.push(ExtentId(at / 8));
+                expect_dirty.sort();
+            }
+            let r = reopen(&s).unwrap();
+            assert_eq!(
+                (r.generation(), r.size()),
+                (s.generation(), s.size()),
+                "i {i}"
+            );
+            assert_eq!(r.dirty_since(0), expect_dirty, "i {i}");
+            assert_eq!(r.dirty_since(s.generation()), vec![], "i {i}");
+            assert_eq!(
+                r.read(0, s.size() as usize).unwrap(),
+                s.read(0, s.size() as usize).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn torn_final_delta_is_ignored_and_truncated_on_open() {
+        let mut s = store(8);
+        for i in 0..30u64 {
+            s.write(i * 8, &[1; 8]).unwrap();
+        }
+        // One more write; the base is now large enough that no compaction hides the deltas.
+        s.write(0, &[2; 8]).unwrap();
+        let gen = s.generation();
+        assert!(!s.backend().read_meta_deltas().is_empty());
+        // Tear the commit delta: flip a byte in the last record.
+        let mut b = s.backend().clone();
+        let n = b.meta_deltas_mut().len();
+        b.meta_deltas_mut()[n - 6] ^= 0xFF;
+        let mut r = ExtentStore::with_extent_size(b, 8).unwrap();
+        // The commit is ignored (previous generation), but the intent still reports the
+        // touched extent dirty, so nothing acknowledged is missing from the dirty map.
+        assert_eq!(r.generation(), gen - 1);
+        assert!(r.dirty_since(gen - 1).contains(&ExtentId(0)));
+        // Open truncated the torn tail, so the next write's deltas are reachable on reopen.
+        r.write(8, &[3; 8]).unwrap();
+        let r2 = reopen(&r).unwrap();
+        assert_eq!(r2.generation(), gen);
+        assert_eq!(r2.read(8, 8).unwrap(), vec![3; 8]);
+        // A garbage tail after a complete commit is likewise ignored.
+        let mut b = s.backend().clone();
+        b.meta_deltas_mut().extend_from_slice(b"FXD1garbage");
+        let r = ExtentStore::with_extent_size(b, 8).unwrap();
+        assert_eq!(r.generation(), gen);
+        assert_eq!(r.dirty_since(0).len(), 30);
+    }
+
+    #[test]
+    fn legacy_fxm1_only_backend_opens_with_same_state() {
+        // A backend holding only a legacy FXM1 base record and no deltas.
+        let dirty: BTreeMap<ExtentId, u64> =
+            [(ExtentId(0), 3), (ExtentId(2), 2)].into_iter().collect();
+        let mut b = MemBackend::new();
+        b.write_meta(encode_meta(8, 20, 3, &dirty));
+        let mut r = ExtentStore::with_extent_size(b, 8).unwrap();
+        assert_eq!((r.size(), r.generation()), (20, 3));
+        assert_eq!(r.dirty_since(0), vec![ExtentId(0), ExtentId(2)]);
+        assert_eq!(r.dirty_since(2), vec![ExtentId(0)]);
+        // And it keeps working: the next write appends deltas over the legacy base.
+        r.write(8, &[9; 8]).unwrap();
+        let r2 = reopen(&r).unwrap();
+        assert_eq!((r2.size(), r2.generation()), (20, 4));
+        assert_eq!(r2.dirty_since(3), vec![ExtentId(1)]);
     }
 }
