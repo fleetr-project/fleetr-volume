@@ -11,9 +11,12 @@
 //! ```
 //!
 //! Extent file names can never collide with `meta` / `meta.deltas`, and [`Backend::list`]
-//! only recognises canonical `extent-<id>.blob` names, so temp files and foreign files in
-//! the directory are ignored. One directory holds one replica and has exactly one writer at
-//! a time: there is no locking, and two `FileBackend`s on the same directory would race
+//! only recognises canonical `extent-<id>.blob` names on regular files, so temp files and
+//! foreign entries in the directory (including a directory or symlink named like a blob)
+//! are ignored. Stale-temp cleanup likewise only removes regular files: a non-file entry
+//! named like a temp file is left alone at open, and a later write that needs that temp
+//! path then fails stop (see Error surface) instead of deleting a foreign entry.
+//! One directory holds one replica and has exactly one writer at a time: there is no locking, and two `FileBackend`s on the same directory would race
 //! (including on the fixed temp file names). The caller owns that exclusion, like it owns
 //! the chain membership that decides which node may write a replica.
 //!
@@ -121,7 +124,9 @@ impl FileBackend {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name == META_TMP_FILE || parse_extent_name(name, ".tmp").is_some() {
+            if (name == META_TMP_FILE || parse_extent_name(name, ".tmp").is_some())
+                && entry.file_type()?.is_file()
+            {
                 match fs::remove_file(entry.path()) {
                     Ok(()) => removed = true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -238,6 +243,15 @@ impl Backend for FileBackend {
                         self.dir.display()
                     )
                 });
+                let file_type = entry.file_type().unwrap_or_else(|e| {
+                    panic!(
+                        "fleetr-volume: listing directory {} failed: {e}",
+                        self.dir.display()
+                    )
+                });
+                if !file_type.is_file() {
+                    return None;
+                }
                 entry
                     .file_name()
                     .to_str()
@@ -488,6 +502,32 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(backend.read_meta().unwrap(), b"good record");
+    }
+
+    #[test]
+    fn non_file_entries_named_like_blobs_or_temps_are_ignored() {
+        let tmp = TempDir::new("non-file-entries");
+        let dir = tmp.path().join("replica");
+        {
+            let mut store = open_store(&dir).unwrap();
+            store.write(0, b"payload!").unwrap();
+        }
+        // Foreign non-files wearing our names: a directory like a blob (list() used to
+        // return it and read() then panicked), directories like temp files (open used
+        // to fail removing them), and a symlink to the real blob under another id.
+        fs::create_dir(dir.join("extent-5.blob")).unwrap();
+        fs::create_dir(dir.join("extent-1.tmp")).unwrap();
+        fs::create_dir(dir.join(META_TMP_FILE)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("extent-0.blob"), dir.join("extent-6.blob")).unwrap();
+
+        let store = open_store(&dir).unwrap();
+        assert_eq!(store.backend().list(), vec![ExtentId(0)]);
+        assert_eq!(store.read(0, 8).unwrap(), b"payload!");
+        // The foreign entries are left untouched, not deleted.
+        assert!(dir.join("extent-5.blob").is_dir());
+        assert!(dir.join("extent-1.tmp").is_dir());
+        assert!(dir.join(META_TMP_FILE).is_dir());
     }
 
     #[test]
