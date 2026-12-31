@@ -3,5 +3,6 @@
 
 pub mod chain;
 pub mod extent;
+pub mod file_backend;
 pub mod scrub;
 pub mod share;

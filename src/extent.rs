@@ -42,8 +42,10 @@
 //! before this record existed) reopens with the derived size, generation 0 and an empty dirty
 //! map, and gets a record on its next write.
 //!
-//! Cost: two small delta appends per write; shortcut: not merged into one because the intent
-//! must be durable before the first extent byte changes; revisit with a real on-disk backend.
+//! Cost: two small delta appends per write, each fsynced by the on-disk backend
+//! ([`crate::file_backend::FileBackend`]) on top of the extent fsyncs; shortcut: not merged
+//! into one because the intent must be durable before the first extent byte changes. Revisit
+//! only with a backend that can make intent + extents durable in one ordered flush.
 
 use std::collections::BTreeMap;
 use std::fmt;
