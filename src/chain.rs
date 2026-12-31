@@ -188,9 +188,10 @@ pub enum Output {
     /// hidden) at the store generation when the pass completed, with each stored
     /// extent's own last-write generation for per-extent repair planning. Feed it to
     /// [`crate::scrub::plan_repairs`] together with the other replicas' reports.
-    // shortcut: the replica drives its own scrub cadence now, but cross-replica repair
-    // scheduling and the extent-fetch transport in the integration repo remain unwired
-    // (docs/volume-integration.md), revisit when the volume controller drives them.
+    // shortcut: the replica drives its own scrub cadence now, and cross-replica repair
+    // scheduling exists in this crate (`crate::scrub::RepairScheduler`), but the
+    // extent-fetch transport and volume controller in the integration repo remain
+    // unwired (docs/volume-integration.md), revisit when the controller drives them.
     ScrubReport(ReplicaReport),
 }
 

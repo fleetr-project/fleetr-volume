@@ -87,8 +87,9 @@ Every replica continuously re-verifies its stored extents (`scrub::scan_batch`):
   feed to `plan_repairs`. Verifying, faulted, and standby replicas do not scrub.
   Hypothesis: one full pass per replica per day at 1 MiB extents is cheap enough — a
   once-per-second tick at the default budget covers ~86 GiB/day; verify against real
-  disk throughput once an on-disk backend exists. Cross-replica repair scheduling and
-  the extent-fetch transport remain controller wiring.
+  disk throughput once an on-disk backend exists. Cross-replica repair scheduling
+  exists in this crate (`scrub::RepairScheduler`, below); only the extent-fetch
+  transport and the volume controller driving it remain controller wiring.
 - Only stored extents are checked; never-written extents read as zeros and have no bytes
   to rot. The metadata record is CRC-checked on open already (`Error::CorruptMeta`).
 - On CRC mismatch the extent is reported corrupt in the replica's `ReplicaReport` and
@@ -123,6 +124,15 @@ rejoining behind, or an operator request. Safety rules (implemented and tested):
 - Rate limiting is the caller's `limit` per plan; excess repairs are counted as
   `deferred`, never dropped silently, and unrepairable extents are always listed so a
   human sees data that exists on no healthy replica.
+- Cadence is `scrub::RepairScheduler` (sans-IO, caller-supplied logical time): it
+  holds the latest report per replica, drops and counts reports older than a
+  configured age so nothing is ever planned from stale reports, emits at most a
+  configured number of repairs per tick (excess deferred to later ticks, in-flight
+  and succeeded repairs not repeated), and backs a failed or unrepairable
+  (target, extent) off exponentially with a cap before re-emitting or re-surfacing
+  it. A fresh report showing an extent healthy clears its backoff. The controller
+  still owns feeding reports in, executing batches over the extent-fetch transport,
+  and reporting outcomes back; that wiring is the remaining controller work.
 - Repair installs at the target's own generation and size: it restores bytes without
   moving the write sequence, so chain ordering and ack accounting are unaffected.
 

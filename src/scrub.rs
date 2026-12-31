@@ -7,6 +7,10 @@
 //! rate-limited list of [`Repair`] actions plus the extents nobody can repair, and
 //! [`drive_repairs`] executes a plan: it fetches each chosen source extent through a
 //! caller-supplied transport and installs it into the target store.
+//! [`RepairScheduler`] adds cadence on top: it holds the latest report per replica,
+//! drops stale ones, emits rate-limited batches per caller tick, and backs off
+//! failed or unrepairable repairs exponentially. The extent-fetch transport and
+//! the volume controller that drives the scheduler live in the integration repo.
 //!
 //! Repair safety rules, in order:
 //! * a corrupt extent is never served and never used as a repair source;
@@ -451,6 +455,237 @@ pub fn apply_repair<S: Backend, T: Backend>(
 ) -> Result<(), Error> {
     let payload = source.read_extent(extent)?;
     target.install_repaired(vec![(extent, payload)])
+}
+
+/// Configuration for [`RepairScheduler`]. All times are caller-supplied logical
+/// ticks in whatever unit the caller ticks in (seconds, controller loops, ...);
+/// the scheduler never reads a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairSchedulerConfig {
+    /// Maximum repairs emitted per [`RepairScheduler::tick`]. Zero pauses
+    /// emission (eligible repairs are counted as deferred, not dropped).
+    pub rate_limit: usize,
+    /// A report whose age at tick time exceeds this is dropped before planning
+    /// and counted in [`RepairBatch::stale_reports_dropped`], so repairs are
+    /// never planned from stale reports.
+    pub max_report_age: u64,
+    /// Backoff after the first failure of a (target, extent) repair; each
+    /// further consecutive failure doubles it.
+    pub base_backoff: u64,
+    /// Cap on the per-(target, extent) backoff delay.
+    pub max_backoff: u64,
+}
+
+/// The outcome a caller reports for an emitted repair, via
+/// [`RepairScheduler::record_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairResult {
+    /// The repair landed. The (target, extent) is not re-emitted from the
+    /// reports already held; a fresh report from the target supersedes this
+    /// (still corrupt there means plan it again, healthy means done).
+    Succeeded,
+    /// The repair was attempted and failed (fetch error, rejected payload).
+    /// The (target, extent) backs off before it is emitted again.
+    Failed,
+    /// The caller found the repair impossible for now (for example the target
+    /// store is unavailable). Backs off exactly like [`Self::Failed`].
+    Unrepairable,
+}
+
+/// One tick's output from [`RepairScheduler::tick`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepairBatch {
+    /// Repairs to execute now, at most the configured rate limit, in
+    /// [`plan_repairs`] order. The caller must report every one back through
+    /// [`RepairScheduler::record_result`]; until it does, the repair counts as
+    /// in flight and is not re-emitted.
+    pub repairs: Vec<Repair>,
+    /// Corrupt extents with no eligible source in the fresh reports (see
+    /// [`RepairPlan::unrepairable`]), excluding any still backing off. Each
+    /// surfaced entry enters backoff, so it is re-surfaced only after its
+    /// backoff expires instead of on every tick.
+    pub unrepairable: Vec<(NodeId, ExtentId)>,
+    /// Eligible repairs beyond this tick's rate limit; the next tick emits
+    /// them (they are not dropped).
+    pub deferred: usize,
+    /// (Target, extent) pairs suppressed this tick because their backoff has
+    /// not expired yet, counting both would-be repairs and unrepairable
+    /// extents.
+    pub backing_off: usize,
+    /// Reports dropped this tick for exceeding the configured maximum age.
+    pub stale_reports_dropped: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    failures: u32,
+    next_eligible: u64,
+}
+
+/// Sans-IO cross-replica repair scheduler: the caller feeds scrub reports in
+/// with [`Self::ingest`] and a logical time, calls [`Self::tick`] for a
+/// rate-limited batch of repairs, executes them through its own transport
+/// (for example [`drive_repairs`] semantics), and reports each outcome back
+/// with [`Self::record_result`]. No clock, no I/O: the same input sequence
+/// always yields the same batches.
+///
+/// Safety is inherited from [`plan_repairs`]: planning runs over the latest
+/// report per replica after dropping reports older than the configured age,
+/// so a corrupt or stale-generation source is never chosen and a stale
+/// report is never planned from. On top of that the scheduler adds cadence:
+///
+/// * at most `rate_limit` repairs per tick, excess deferred to later ticks;
+/// * an emitted repair is in flight until its result is recorded, and a
+///   succeeded repair is not re-emitted from the same reports, so the rate
+///   limit spreads distinct repairs across ticks instead of repeating the
+///   head of the plan;
+/// * a failed or unrepairable (target, extent) backs off exponentially
+///   (`base_backoff`, doubling per consecutive failure, capped at
+///   `max_backoff`) before it is emitted or surfaced again;
+/// * a fresh report from a replica clears the backoff of every extent it no
+///   longer lists corrupt, so a healed extent is immediately eligible again
+///   if it later rots.
+///
+/// Logical time is expected to be non-decreasing across calls; a backwards
+/// step is treated as age zero rather than an error, keeping the scheduler
+/// total and deterministic.
+#[derive(Debug, Clone)]
+pub struct RepairScheduler {
+    config: RepairSchedulerConfig,
+    /// Latest report per replica and the logical time it was ingested.
+    reports: BTreeMap<NodeId, (ReplicaReport, u64)>,
+    backoff: BTreeMap<(NodeId, ExtentId), Backoff>,
+    /// Emitted repairs whose result has not been recorded yet.
+    in_flight: BTreeSet<(NodeId, ExtentId)>,
+    /// Succeeded (target, extent) pairs suppressed until a fresh report from
+    /// the target arrives.
+    done: BTreeSet<(NodeId, ExtentId)>,
+}
+
+impl RepairScheduler {
+    pub fn new(config: RepairSchedulerConfig) -> Self {
+        RepairScheduler {
+            config,
+            reports: BTreeMap::new(),
+            backoff: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
+            done: BTreeSet::new(),
+        }
+    }
+
+    /// Records the latest scrub report from a replica at logical time `now`,
+    /// replacing any earlier report from the same replica. Extents the report
+    /// no longer lists corrupt are healthy again: their backoff (and any
+    /// succeeded-suppression for this replica, which the fresh report
+    /// supersedes either way) is cleared.
+    pub fn ingest(&mut self, now: u64, report: ReplicaReport) {
+        let node = report.node;
+        self.backoff
+            .retain(|&(target, extent), _| target != node || report.corrupt.contains(&extent));
+        self.done.retain(|&(target, _)| target != node);
+        self.reports.insert(node, (report, now));
+    }
+
+    /// Reports the outcome of an emitted repair at logical time `now`.
+    /// Failure and unrepairable start (or extend) the (target, extent)
+    /// backoff; success suppresses re-emission until a fresh report from the
+    /// target. Recording a result for a repair that was never emitted is
+    /// accepted the same way, so a caller that executed a plan itself can
+    /// still feed outcomes in.
+    pub fn record_result(&mut self, now: u64, repair: Repair, result: RepairResult) {
+        let key = (repair.target, repair.extent);
+        self.in_flight.remove(&key);
+        match result {
+            RepairResult::Succeeded => {
+                self.backoff.remove(&key);
+                self.done.insert(key);
+            }
+            RepairResult::Failed | RepairResult::Unrepairable => {
+                self.done.remove(&key);
+                self.start_backoff(now, key);
+            }
+        }
+    }
+
+    /// Drops stale reports, plans from the fresh ones with [`plan_repairs`]
+    /// safety rules, and emits at most the configured rate limit of repairs
+    /// that are neither in flight, already succeeded, nor backing off.
+    pub fn tick(&mut self, now: u64) -> RepairBatch {
+        let max_age = self.config.max_report_age;
+        let before = self.reports.len();
+        self.reports
+            .retain(|_, (_, received)| now.saturating_sub(*received) <= max_age);
+        let stale_reports_dropped = before - self.reports.len();
+        // An in-flight repair whose target report just went stale can no
+        // longer be re-planned from held state; release it so a fresh report
+        // plans it again instead of it being suppressed forever.
+        let held: BTreeSet<NodeId> = self.reports.keys().copied().collect();
+        self.in_flight.retain(|&(target, _)| held.contains(&target));
+
+        let reports: Vec<ReplicaReport> = self
+            .reports
+            .values()
+            .map(|(report, _)| report.clone())
+            .collect();
+        let plan = plan_repairs(&reports, usize::MAX);
+
+        let mut batch = RepairBatch {
+            stale_reports_dropped,
+            ..RepairBatch::default()
+        };
+        for repair in plan.repairs {
+            let key = (repair.target, repair.extent);
+            if self.in_flight.contains(&key) || self.done.contains(&key) {
+                continue;
+            }
+            if self.is_backing_off(now, key) {
+                batch.backing_off += 1;
+                continue;
+            }
+            if batch.repairs.len() < self.config.rate_limit {
+                self.in_flight.insert(key);
+                batch.repairs.push(repair);
+            } else {
+                batch.deferred += 1;
+            }
+        }
+        for key in plan.unrepairable {
+            if self.is_backing_off(now, key) {
+                batch.backing_off += 1;
+                continue;
+            }
+            // Surface it once, then back off: re-surfacing every tick would
+            // drown the caller, never re-surfacing would hide lost data.
+            self.start_backoff(now, key);
+            batch.unrepairable.push(key);
+        }
+        batch
+    }
+
+    fn is_backing_off(&self, now: u64, key: (NodeId, ExtentId)) -> bool {
+        self.backoff
+            .get(&key)
+            .is_some_and(|backoff| now < backoff.next_eligible)
+    }
+
+    fn start_backoff(&mut self, now: u64, key: (NodeId, ExtentId)) {
+        let failures = self.backoff.get(&key).map_or(1, |b| b.failures + 1);
+        // base * 2^(failures-1), capped; checked shifts keep huge failure
+        // counts from overflowing before the cap applies.
+        let shift = failures - 1;
+        let delay = 1u64
+            .checked_shl(shift)
+            .and_then(|factor| self.config.base_backoff.checked_mul(factor))
+            .unwrap_or(u64::MAX)
+            .min(self.config.max_backoff);
+        self.backoff.insert(
+            key,
+            Backoff {
+                failures,
+                next_eligible: now.saturating_add(delay),
+            },
+        );
+    }
 }
 
 /// Plain-data locality signal for one replica, for scheduler scoring.
@@ -1226,5 +1461,199 @@ mod tests {
         assert!(locality_hints(&[]).is_empty());
         let far = locality_hints(&[report(1, 0, &[], &[]), report(2, 10_000, &[], &[])]);
         assert_eq!(far[1].score(), 1);
+    }
+    fn scheduler(rate_limit: usize, max_report_age: u64) -> RepairScheduler {
+        RepairScheduler::new(RepairSchedulerConfig {
+            rate_limit,
+            max_report_age,
+            base_backoff: 10,
+            max_backoff: 25,
+        })
+    }
+
+    /// Node 1 healthy and current on extents 0..5; node 2 corrupt on `corrupt`.
+    fn ingest_pair(sched: &mut RepairScheduler, now: u64, corrupt: &[u64]) {
+        let gens: Vec<(u64, u64)> = (0..5).map(|e| (e, 5)).collect();
+        sched.ingest(now, report(1, 5, &[], &gens));
+        sched.ingest(now, report(2, 5, corrupt, &gens));
+    }
+
+    #[test]
+    fn scheduler_rate_limit_spreads_distinct_repairs_across_ticks() {
+        let mut sched = scheduler(2, 1_000);
+        ingest_pair(&mut sched, 0, &[0, 1, 2, 3, 4]);
+        let mut seen = Vec::new();
+        // Tick 1 emits 2 and defers 3; without recording results the next tick
+        // must emit the *next* repairs, not repeat the in-flight head.
+        let batch = sched.tick(0);
+        assert_eq!(batch.repairs.len(), 2);
+        assert_eq!(batch.deferred, 3);
+        seen.extend(batch.repairs.iter().map(|r| r.extent));
+        let batch = sched.tick(1);
+        assert_eq!(batch.repairs.len(), 2);
+        assert_eq!(batch.deferred, 1);
+        seen.extend(batch.repairs.iter().map(|r| r.extent));
+        // Recording success does not resurrect a repair from the same reports:
+        // the last tick emits only the one remaining extent, then nothing.
+        for repair in batch.repairs.clone() {
+            sched.record_result(1, repair, RepairResult::Succeeded);
+        }
+        let batch = sched.tick(2);
+        assert_eq!(batch.repairs.len(), 1);
+        assert_eq!(batch.deferred, 0);
+        seen.extend(batch.repairs.iter().map(|r| r.extent));
+        assert_eq!(
+            seen,
+            vec![
+                ExtentId(0),
+                ExtentId(1),
+                ExtentId(2),
+                ExtentId(3),
+                ExtentId(4)
+            ],
+            "every corrupt extent exactly once, in plan order"
+        );
+        assert!(batch.repairs.iter().all(|r| r.source == NodeId(1)));
+        // A zero rate limit pauses emission without dropping the work.
+        let mut paused = scheduler(0, 1_000);
+        ingest_pair(&mut paused, 0, &[0, 1]);
+        let batch = paused.tick(0);
+        assert!(batch.repairs.is_empty());
+        assert_eq!(batch.deferred, 2);
+    }
+
+    #[test]
+    fn scheduler_never_plans_from_stale_reports() {
+        let mut sched = scheduler(10, 100);
+        ingest_pair(&mut sched, 0, &[0]);
+        // Age exactly at the limit is still fresh; one tick past it both
+        // reports are dropped, counted, and nothing is planned from them.
+        assert_eq!(sched.tick(100).repairs.len(), 1);
+        let batch = sched.tick(101);
+        assert!(batch.repairs.is_empty() && batch.unrepairable.is_empty());
+        assert_eq!(batch.stale_reports_dropped, 2);
+        // The drop is not repeated, and a fresh report plans again (the
+        // in-flight repair from the stale era does not suppress it forever).
+        assert_eq!(sched.tick(102).stale_reports_dropped, 0);
+        ingest_pair(&mut sched, 200, &[0]);
+        let batch = sched.tick(200);
+        assert_eq!(batch.repairs.len(), 1);
+        assert_eq!(batch.repairs[0].extent, ExtentId(0));
+        // A stale *source* report alone also blocks planning: only the target
+        // re-reports, so the extent surfaces unrepairable instead of being
+        // repaired from the dropped source.
+        let mut sched = scheduler(10, 100);
+        let gens: Vec<(u64, u64)> = (0..5).map(|e| (e, 5)).collect();
+        sched.ingest(0, report(1, 5, &[], &gens));
+        sched.ingest(150, report(2, 5, &[0], &gens));
+        let batch = sched.tick(150);
+        assert!(batch.repairs.is_empty());
+        assert_eq!(batch.stale_reports_dropped, 1);
+        assert_eq!(batch.unrepairable, vec![(NodeId(2), ExtentId(0))]);
+    }
+
+    #[test]
+    fn scheduler_backs_off_failed_repairs_exponentially_with_a_cap() {
+        let mut sched = scheduler(10, 100_000);
+        ingest_pair(&mut sched, 0, &[0]);
+        let repair = sched.tick(0).repairs[0];
+        // Failure at t=0: base backoff 10, so t=9 is suppressed (counted as
+        // backing off, not deferred) and t=10 re-emits.
+        sched.record_result(0, repair, RepairResult::Failed);
+        let batch = sched.tick(9);
+        assert!(batch.repairs.is_empty());
+        assert_eq!((batch.backing_off, batch.deferred), (1, 0));
+        assert_eq!(sched.tick(10).repairs, vec![repair]);
+        // Second failure doubles to 20: eligible at 10+20=30, not before.
+        sched.record_result(10, repair, RepairResult::Failed);
+        assert!(sched.tick(29).repairs.is_empty());
+        assert_eq!(sched.tick(30).repairs, vec![repair]);
+        // Third failure would be 40 but caps at 25: eligible at 30+25=55.
+        // Unrepairable backs off the same way and keeps the cap.
+        sched.record_result(30, repair, RepairResult::Unrepairable);
+        assert!(sched.tick(54).repairs.is_empty());
+        assert_eq!(sched.tick(55).repairs, vec![repair]);
+        sched.record_result(55, repair, RepairResult::Failed);
+        assert!(sched.tick(79).repairs.is_empty());
+        assert_eq!(sched.tick(80).repairs, vec![repair]);
+    }
+
+    #[test]
+    fn scheduler_surfaces_unrepairable_once_then_backs_it_off() {
+        // No healthy source: node 2's extent 0 is corrupt everywhere it exists.
+        let mut sched = scheduler(10, 100_000);
+        let gens: Vec<(u64, u64)> = (0..5).map(|e| (e, 5)).collect();
+        sched.ingest(0, report(1, 5, &[0], &gens));
+        sched.ingest(0, report(2, 5, &[0], &gens));
+        let batch = sched.tick(0);
+        assert_eq!(
+            batch.unrepairable,
+            vec![(NodeId(1), ExtentId(0)), (NodeId(2), ExtentId(0))]
+        );
+        // Not re-surfaced every tick; counted as backing off instead.
+        let batch = sched.tick(1);
+        assert!(batch.unrepairable.is_empty());
+        assert_eq!(batch.backing_off, 2);
+        // After the base backoff it surfaces again (lost data stays visible).
+        let batch = sched.tick(10);
+        assert_eq!(batch.unrepairable.len(), 2);
+    }
+
+    #[test]
+    fn scheduler_healthy_report_clears_backoff() {
+        let mut sched = scheduler(10, 100_000);
+        ingest_pair(&mut sched, 0, &[0]);
+        let repair = sched.tick(0).repairs[0];
+        sched.record_result(0, repair, RepairResult::Failed);
+        assert!(sched.tick(5).repairs.is_empty(), "still backing off");
+        // A fresh report showing the extent healthy clears the backoff: when
+        // the extent rots again it is planned immediately, not after the old
+        // backoff, and its failure count restarts at the base delay.
+        ingest_pair(&mut sched, 6, &[]);
+        assert!(sched.tick(6).repairs.is_empty());
+        ingest_pair(&mut sched, 7, &[0]);
+        let batch = sched.tick(7);
+        assert_eq!(batch.repairs, vec![repair]);
+        sched.record_result(7, repair, RepairResult::Failed);
+        assert!(sched.tick(16).repairs.is_empty());
+        assert_eq!(sched.tick(17).repairs, vec![repair]);
+        // A fresh report still showing corruption after a success re-plans it
+        // (the success suppression is superseded), rather than hiding it.
+        sched.record_result(17, repair, RepairResult::Succeeded);
+        assert!(sched.tick(18).repairs.is_empty());
+        ingest_pair(&mut sched, 19, &[0]);
+        assert_eq!(sched.tick(19).repairs, vec![repair]);
+    }
+
+    #[test]
+    fn scheduler_is_deterministic_for_the_same_input_sequence() {
+        fn run() -> Vec<RepairBatch> {
+            let mut sched = scheduler(2, 50);
+            let mut batches = Vec::new();
+            ingest_pair(&mut sched, 0, &[2, 0, 1]);
+            for now in [0, 1, 2, 12, 40, 100] {
+                let batch = sched.tick(now);
+                for (i, repair) in batch.repairs.iter().enumerate() {
+                    let result = if i == 0 {
+                        RepairResult::Failed
+                    } else {
+                        RepairResult::Succeeded
+                    };
+                    sched.record_result(now, *repair, result);
+                }
+                batches.push(batch);
+                if now == 40 {
+                    ingest_pair(&mut sched, 41, &[1]);
+                }
+            }
+            batches
+        }
+        let first = run();
+        assert_eq!(first, run());
+        // The sequence actually exercised emission, backoff and staleness, so
+        // the equality above is not vacuous.
+        assert!(first.iter().any(|b| !b.repairs.is_empty()));
+        assert!(first.iter().any(|b| b.backing_off > 0));
+        assert!(first.iter().any(|b| b.stale_reports_dropped > 0));
     }
 }
