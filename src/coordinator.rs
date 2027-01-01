@@ -27,6 +27,13 @@
 //! Unrepairable extents are surfaced from the scheduler batch as-is; the
 //! scheduler already starts their backoff when it surfaces them, so the
 //! coordinator does not record a second result for them.
+//!
+//! Cumulative outcome counters ([`CoordinatorStats`], via
+//! [`RepairCoordinator::stats`]) are incremented at that same recording
+//! point, so they inherit the exactly-once property: inspecting a step
+//! repeatedly or feeding duplicate responses never double-counts. The
+//! counters are process-lifetime only and reset when a new coordinator is
+//! constructed (for example on restart); they are not persisted.
 
 use crate::chain::NodeId;
 use crate::extent::{Error, ExtentId};
@@ -68,6 +75,48 @@ pub struct CoordinatorStep {
     pub stale_reports_dropped: usize,
 }
 
+/// Cumulative, saturating counters for every terminal repair outcome the
+/// coordinator recorded, plus the composed requester's counters. Plain
+/// data, copied out by [`RepairCoordinator::stats`]; process-lifetime only,
+/// reset on restart (a fresh coordinator starts at zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CoordinatorStats {
+    /// Repairs whose install the caller confirmed successful.
+    pub installs: u64,
+    /// Repairs recorded as failed, for any reason: refusals, exhausted
+    /// timeouts, failed installs, and internal failures. `refusals` and
+    /// `timeouts` below are subsets of this count, so terminal outcomes
+    /// total `installs + failures`.
+    pub failures: u64,
+    /// Failures caused by a typed refusal from the source.
+    pub refusals: u64,
+    /// Failures caused by a fetch timeout with retries exhausted. (Every
+    /// expired attempt, including retried ones, is in `fetch.timeouts`.)
+    pub timeouts: u64,
+    /// Unrepairable (target, extent) surfacings: one per entry surfaced on
+    /// a tick, matching the scheduler backoff semantics, so an extent that
+    /// stays unrepairable is counted again only when it is re-surfaced
+    /// after its backoff expires.
+    pub unrepairable: u64,
+    /// The composed requester's counters (duplicates, rejections, expired
+    /// attempts, retries) at snapshot time.
+    pub fetch: FetchStats,
+}
+
+/// Which terminal path produced an outcome, so `record` can attribute the
+/// failure counters. The outcome itself only carries success/failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutcomeKind {
+    /// A typed refusal answered the fetch request.
+    Refusal,
+    /// A fetch timeout with retries exhausted.
+    Timeout,
+    /// The caller confirmed the install result (success or failure).
+    Install,
+    /// A failure with no fetch outcome behind it (see `tick`).
+    Internal,
+}
+
 /// The coordinator state machine; see the module docs.
 #[derive(Debug, Clone)]
 pub struct RepairCoordinator {
@@ -77,6 +126,9 @@ pub struct RepairCoordinator {
     /// repair's expected generation can be resolved from its source's
     /// report at submit time (the scheduler keeps its own copies private).
     reports: BTreeMap<NodeId, ReplicaReport>,
+    /// Outcome counters; the `fetch` field is filled in by `stats()` from
+    /// the requester and stays default here.
+    counters: CoordinatorStats,
 }
 
 impl RepairCoordinator {
@@ -85,6 +137,7 @@ impl RepairCoordinator {
             scheduler: RepairScheduler::new(config.scheduler),
             requester: FetchRequester::new(config.fetch),
             reports: BTreeMap::new(),
+            counters: CoordinatorStats::default(),
         }
     }
 
@@ -104,9 +157,13 @@ impl RepairCoordinator {
     pub fn tick(&mut self, now: u64) -> CoordinatorStep {
         let mut step = CoordinatorStep::default();
         let fetch_step = self.requester.tick(now);
-        self.absorb(now, fetch_step, &mut step);
+        self.absorb(now, fetch_step, OutcomeKind::Timeout, &mut step);
 
         let batch = self.scheduler.tick(now);
+        self.counters.unrepairable = self
+            .counters
+            .unrepairable
+            .saturating_add(batch.unrepairable.len() as u64);
         step.unrepairable = batch.unrepairable;
         step.deferred = batch.deferred;
         step.backing_off = batch.backing_off;
@@ -130,6 +187,7 @@ impl RepairCoordinator {
                             repair,
                             result: RepairResult::Failed,
                         },
+                        OutcomeKind::Internal,
                         &mut step,
                     );
                 }
@@ -145,7 +203,7 @@ impl RepairCoordinator {
     pub fn on_response(&mut self, now: u64, response: FetchResponse) -> CoordinatorStep {
         let mut step = CoordinatorStep::default();
         let fetch_step = self.requester.on_response(now, response);
-        self.absorb(now, fetch_step, &mut step);
+        self.absorb(now, fetch_step, OutcomeKind::Refusal, &mut step);
         step
     }
 
@@ -162,7 +220,7 @@ impl RepairCoordinator {
     ) -> CoordinatorStep {
         let mut step = CoordinatorStep::default();
         let fetch_step = self.requester.record_install(now, id, result);
-        self.absorb(now, fetch_step, &mut step);
+        self.absorb(now, fetch_step, OutcomeKind::Install, &mut step);
         step
     }
 
@@ -177,26 +235,62 @@ impl RepairCoordinator {
         self.requester.queued()
     }
 
-    /// Counters for responses and timeouts absorbed without installing.
-    pub fn stats(&self) -> FetchStats {
-        self.requester.stats()
+    /// Cumulative outcome counters (see [`CoordinatorStats`]), including
+    /// the requester's counters for responses and timeouts absorbed
+    /// without installing. Process-lifetime only; reset on restart.
+    pub fn stats(&self) -> CoordinatorStats {
+        CoordinatorStats {
+            fetch: self.requester.stats(),
+            ..self.counters
+        }
     }
 
     /// Moves one requester step into `step`, recording each of its outcomes
     /// into the scheduler exactly once. The requester produces each outcome
     /// at most once per repair, so absorbing is the single recording point
     /// for every terminal path (refusal, timeout, install result).
-    fn absorb(&mut self, now: u64, fetch_step: FetchStep, step: &mut CoordinatorStep) {
+    fn absorb(
+        &mut self,
+        now: u64,
+        fetch_step: FetchStep,
+        kind: OutcomeKind,
+        step: &mut CoordinatorStep,
+    ) {
         step.requests.extend(fetch_step.requests);
         step.installs.extend(fetch_step.installs);
         for outcome in fetch_step.outcomes {
-            self.record(now, outcome, step);
+            self.record(now, outcome, kind, step);
         }
     }
 
-    fn record(&mut self, now: u64, outcome: FetchOutcome, step: &mut CoordinatorStep) {
+    fn record(
+        &mut self,
+        now: u64,
+        outcome: FetchOutcome,
+        kind: OutcomeKind,
+        step: &mut CoordinatorStep,
+    ) {
         self.scheduler
             .record_result(now, outcome.repair, outcome.result);
+        // Counted here, at the single recording point, so the counters are
+        // exactly-once like the scheduler recording itself.
+        match outcome.result {
+            RepairResult::Succeeded => {
+                self.counters.installs = self.counters.installs.saturating_add(1);
+            }
+            RepairResult::Failed | RepairResult::Unrepairable => {
+                self.counters.failures = self.counters.failures.saturating_add(1);
+                match kind {
+                    OutcomeKind::Refusal => {
+                        self.counters.refusals = self.counters.refusals.saturating_add(1);
+                    }
+                    OutcomeKind::Timeout => {
+                        self.counters.timeouts = self.counters.timeouts.saturating_add(1);
+                    }
+                    OutcomeKind::Install | OutcomeKind::Internal => {}
+                }
+            }
+        }
         step.outcomes.push(outcome);
     }
 }
@@ -287,7 +381,7 @@ mod tests {
         let step = c.on_response(1, response);
         assert!(step.installs.is_empty());
         assert!(step.outcomes.is_empty());
-        assert_eq!(c.stats().duplicates_ignored, 1);
+        assert_eq!(c.stats().fetch.duplicates_ignored, 1);
 
         let installed =
             target.install_repaired(vec![(install.repair.extent, install.payload.clone())]);
@@ -363,7 +457,7 @@ mod tests {
         // Recorded in the same tick, so the scheduler already backs it off
         // rather than re-emitting it immediately.
         assert_eq!(step.backing_off, 1);
-        assert_eq!(c.stats().timeouts, 1);
+        assert_eq!(c.stats().fetch.timeouts, 1);
 
         let step = c.tick(15);
         assert_eq!(step.requests.len(), 1);
@@ -414,7 +508,7 @@ mod tests {
         let step = c.on_response(1, bad);
         assert!(step.installs.is_empty());
         assert!(step.outcomes.is_empty());
-        assert_eq!(c.stats().rejected_responses, 1);
+        assert_eq!(c.stats().fetch.rejected_responses, 1);
 
         let good = respond(NodeId(3), &source, &request);
         let step = c.on_response(2, good);
@@ -461,5 +555,110 @@ mod tests {
         assert_eq!(step.requests.len(), 1);
         assert_eq!(step.requests[0].extent, ExtentId(2));
         assert_eq!(step.deferred, 0);
+    }
+
+    #[test]
+    fn stats_count_a_success_exactly_once() {
+        let source = store_with(3);
+        let mut c = coordinator(4, 10, 1);
+        assert_eq!(c.stats(), CoordinatorStats::default());
+        ingest_pair(&mut c, 0);
+        let step = c.tick(0);
+        let response = respond(NodeId(1), &source, &step.requests[0]);
+        let step = c.on_response(1, response.clone());
+        let install = step.installs[0].clone();
+        // Nothing terminal yet: no counter moves before confirmation.
+        assert_eq!(c.stats().installs, 0);
+        assert_eq!(c.stats().failures, 0);
+
+        let step = c.record_install(2, install.id, Ok(()));
+        assert_eq!(step.outcomes.len(), 1);
+        // Inspecting the step and the snapshot repeatedly counts nothing.
+        for _ in 0..3 {
+            assert_eq!(step.outcomes[0].result, RepairResult::Succeeded);
+            assert_eq!(c.stats().installs, 1);
+            assert_eq!(c.stats().failures, 0);
+        }
+        // Duplicate/late response and duplicate confirmation count nothing.
+        let step = c.on_response(3, response);
+        assert!(step.outcomes.is_empty());
+        let step = c.record_install(3, install.id, Ok(()));
+        assert!(step.outcomes.is_empty());
+        let stats = c.stats();
+        assert_eq!(stats.installs, 1);
+        assert_eq!(stats.failures, 0);
+        assert_eq!(stats.refusals, 0);
+        assert_eq!(stats.timeouts, 0);
+        assert_eq!(stats.unrepairable, 0);
+    }
+
+    #[test]
+    fn stats_attribute_refusal_install_failure_and_timeout() {
+        let source = store_with(3);
+
+        // Refusal: a failure, attributed to refusals only.
+        let mut c = coordinator(4, 10, 1);
+        ingest_pair(&mut c, 0);
+        let request = c.tick(0).requests[0];
+        let refused = FetchResponse::Refused {
+            id: request.id,
+            source: NodeId(1),
+            extent: ExtentId(1),
+            reason: FetchRefusal::Corrupt,
+        };
+        c.on_response(1, refused.clone());
+        // A duplicate refusal counts nothing more.
+        c.on_response(1, refused);
+        let stats = c.stats();
+        assert_eq!(stats.failures, 1);
+        assert_eq!(stats.refusals, 1);
+        assert_eq!(stats.timeouts, 0);
+        assert_eq!(stats.installs, 0);
+
+        // Failed install: a failure, attributed to neither refusals nor
+        // timeouts.
+        let mut c = coordinator(4, 10, 1);
+        ingest_pair(&mut c, 0);
+        let step = c.tick(0);
+        let response = respond(NodeId(1), &source, &step.requests[0]);
+        let install = c.on_response(1, response).installs[0].clone();
+        c.record_install(2, install.id, Err(Error::Corrupt(ExtentId(1))));
+        let stats = c.stats();
+        assert_eq!(stats.failures, 1);
+        assert_eq!(stats.refusals, 0);
+        assert_eq!(stats.timeouts, 0);
+        assert_eq!(stats.installs, 0);
+
+        // Exhausted timeout: a failure, attributed to timeouts only.
+        let mut c = coordinator(4, 5, 0);
+        ingest_pair(&mut c, 0);
+        c.tick(0);
+        c.tick(5);
+        let stats = c.stats();
+        assert_eq!(stats.failures, 1);
+        assert_eq!(stats.timeouts, 1);
+        assert_eq!(stats.refusals, 0);
+        assert_eq!(stats.installs, 0);
+        // The requester's per-attempt timeout count rides along.
+        assert_eq!(stats.fetch.timeouts, 1);
+    }
+
+    #[test]
+    fn stats_count_unrepairable_once_per_surfacing() {
+        let mut c = coordinator(4, 10, 1);
+        c.ingest(0, report(1, 3, &[1], &[(1, 2)]));
+        c.ingest(0, report(2, 3, &[1], &[(1, 2)]));
+        let step = c.tick(0);
+        assert_eq!(step.unrepairable.len(), 2);
+        assert_eq!(c.stats().unrepairable, 2);
+        // Backing off: not re-surfaced, not re-counted.
+        let step = c.tick(1);
+        assert!(step.unrepairable.is_empty());
+        assert_eq!(c.stats().unrepairable, 2);
+        // After backoff expires it is surfaced (and counted) again.
+        let step = c.tick(11);
+        assert_eq!(step.unrepairable.len(), 2);
+        assert_eq!(c.stats().unrepairable, 4);
+        assert_eq!(c.stats().failures, 0);
     }
 }
