@@ -32,8 +32,11 @@
 //! [`RepairCoordinator::stats`]) are incremented at that same recording
 //! point, so they inherit the exactly-once property: inspecting a step
 //! repeatedly or feeding duplicate responses never double-counts. The
-//! counters are process-lifetime only and reset when a new coordinator is
-//! constructed (for example on restart); they are not persisted.
+//! counters survive a restart only if the shell persists the
+//! [`RepairCoordinator::stats`] snapshot and seeds the next coordinator
+//! with [`RepairCoordinator::with_stats`]; persisting them is the
+//! shell's job, this crate does no I/O. Seeding restores counters only,
+//! not scheduler or in-flight state.
 
 use crate::chain::NodeId;
 use crate::extent::{Error, ExtentId};
@@ -77,8 +80,10 @@ pub struct CoordinatorStep {
 
 /// Cumulative, saturating counters for every terminal repair outcome the
 /// coordinator recorded, plus the composed requester's counters. Plain
-/// data, copied out by [`RepairCoordinator::stats`]; process-lifetime only,
-/// reset on restart (a fresh coordinator starts at zero).
+/// data, copied out by [`RepairCoordinator::stats`] and accepted back by
+/// [`RepairCoordinator::with_stats`], so a shell that persists the
+/// snapshot can carry the counters across a restart. A fresh coordinator
+/// ([`RepairCoordinator::new`]) starts at zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoordinatorStats {
     /// Repairs whose install the caller confirmed successful.
@@ -133,11 +138,27 @@ pub struct RepairCoordinator {
 
 impl RepairCoordinator {
     pub fn new(config: RepairCoordinatorConfig) -> Self {
+        RepairCoordinator::with_stats(config, CoordinatorStats::default())
+    }
+
+    /// A coordinator seeded with prior outcome counters, for example a
+    /// [`RepairCoordinator::stats`] snapshot the shell persisted before a
+    /// restart. Seeding affects counters only: scheduling and fetch
+    /// behaviour are identical to [`RepairCoordinator::new`], and no
+    /// in-flight or finished repair is remembered, so a duplicate or
+    /// late response from before the restart installs nothing and
+    /// records no second terminal outcome (the requester counts it as
+    /// unknown). Counters only move up from the seed, saturating at
+    /// `u64::MAX` instead of wrapping.
+    pub fn with_stats(config: RepairCoordinatorConfig, stats: CoordinatorStats) -> Self {
         RepairCoordinator {
             scheduler: RepairScheduler::new(config.scheduler),
-            requester: FetchRequester::new(config.fetch),
+            requester: FetchRequester::with_stats(config.fetch, stats.fetch),
             reports: BTreeMap::new(),
-            counters: CoordinatorStats::default(),
+            counters: CoordinatorStats {
+                fetch: FetchStats::default(),
+                ..stats
+            },
         }
     }
 
@@ -237,7 +258,9 @@ impl RepairCoordinator {
 
     /// Cumulative outcome counters (see [`CoordinatorStats`]), including
     /// the requester's counters for responses and timeouts absorbed
-    /// without installing. Process-lifetime only; reset on restart.
+    /// without installing. Persist this snapshot and seed the next
+    /// coordinator with [`RepairCoordinator::with_stats`] to carry the
+    /// counters across a restart.
     pub fn stats(&self) -> CoordinatorStats {
         CoordinatorStats {
             fetch: self.requester.stats(),
@@ -330,8 +353,8 @@ mod tests {
         }
     }
 
-    fn coordinator(rate_limit: usize, timeout: u64, max_retries: u32) -> RepairCoordinator {
-        RepairCoordinator::new(RepairCoordinatorConfig {
+    fn config(rate_limit: usize, timeout: u64, max_retries: u32) -> RepairCoordinatorConfig {
+        RepairCoordinatorConfig {
             scheduler: RepairSchedulerConfig {
                 rate_limit,
                 max_report_age: 1_000,
@@ -343,7 +366,11 @@ mod tests {
                 timeout,
                 max_retries,
             },
-        })
+        }
+    }
+
+    fn coordinator(rate_limit: usize, timeout: u64, max_retries: u32) -> RepairCoordinator {
+        RepairCoordinator::new(config(rate_limit, timeout, max_retries))
     }
 
     /// Target node 2 corrupt on extent 1 (generation 2), source node 1
@@ -660,5 +687,79 @@ mod tests {
         assert_eq!(step.unrepairable.len(), 2);
         assert_eq!(c.stats().unrepairable, 4);
         assert_eq!(c.stats().failures, 0);
+    }
+
+    #[test]
+    fn stats_snapshot_restores_into_a_new_coordinator_without_double_counting() {
+        let source = store_with(3);
+        let mut c = coordinator(4, 10, 1);
+        ingest_pair(&mut c, 0);
+        let request = c.tick(0).requests[0];
+        let response = respond(NodeId(1), &source, &request);
+        let install = c.on_response(1, response.clone()).installs[0].clone();
+        // A duplicate response before the snapshot: counted once, in the
+        // fetch counters the snapshot must also carry.
+        c.on_response(1, response.clone());
+        c.record_install(2, install.id, Ok(()));
+        let snapshot = c.stats();
+        assert_eq!(snapshot.installs, 1);
+        assert_eq!(snapshot.fetch.duplicates_ignored, 1);
+
+        // Restore into a new coordinator (the restart seam): counters
+        // match the snapshot exactly, fetch counters included.
+        let mut restored = RepairCoordinator::with_stats(config(4, 10, 1), snapshot);
+        assert_eq!(restored.stats(), snapshot);
+
+        // The pre-restart response fed again installs nothing and records
+        // no second terminal outcome; only the requester's unknown count
+        // moves, since finished ids are not part of the snapshot.
+        let step = restored.on_response(3, response);
+        assert!(step.installs.is_empty());
+        assert!(step.outcomes.is_empty());
+        let stats = restored.stats();
+        assert_eq!(stats.installs, snapshot.installs);
+        assert_eq!(stats.failures, snapshot.failures);
+        assert_eq!(stats.fetch.duplicates_ignored, 1);
+        assert_eq!(stats.fetch.unknown_responses, 1);
+
+        // Scheduling/fetch behaviour is unaffected by the seed: a fresh
+        // repair runs end to end and increments from the seeded values,
+        // exactly once despite a duplicate response and confirmation.
+        ingest_pair(&mut restored, 4);
+        let request = restored.tick(4).requests[0];
+        let response = respond(NodeId(1), &source, &request);
+        let install = restored.on_response(5, response.clone()).installs[0].clone();
+        restored.on_response(5, response);
+        restored.record_install(6, install.id, Ok(()));
+        restored.record_install(6, install.id, Ok(()));
+        let stats = restored.stats();
+        assert_eq!(stats.installs, 2);
+        assert_eq!(stats.failures, 0);
+        assert_eq!(stats.fetch.duplicates_ignored, 2);
+    }
+
+    #[test]
+    fn seeded_counters_saturate_instead_of_wrapping() {
+        let source = store_with(3);
+        let seed = CoordinatorStats {
+            installs: u64::MAX,
+            fetch: FetchStats {
+                duplicates_ignored: u64::MAX,
+                ..FetchStats::default()
+            },
+            ..CoordinatorStats::default()
+        };
+        let mut c = RepairCoordinator::with_stats(config(4, 10, 1), seed);
+        assert_eq!(c.stats(), seed);
+        ingest_pair(&mut c, 0);
+        let request = c.tick(0).requests[0];
+        let response = respond(NodeId(1), &source, &request);
+        let install = c.on_response(1, response.clone()).installs[0].clone();
+        c.on_response(1, response);
+        c.record_install(2, install.id, Ok(()));
+        // Monotonic: pinned at the maximum, never wrapped to a small
+        // value (and no overflow panic).
+        assert_eq!(c.stats().installs, u64::MAX);
+        assert_eq!(c.stats().fetch.duplicates_ignored, u64::MAX);
     }
 }

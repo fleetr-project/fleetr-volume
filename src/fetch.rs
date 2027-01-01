@@ -290,6 +290,19 @@ impl FetchRequester {
         }
     }
 
+    /// A requester seeded with prior counters (for example restored by
+    /// the shell after a restart), otherwise identical to
+    /// [`FetchRequester::new`]: no pending or finished repair is
+    /// remembered, so a pre-restart response counts as unknown, never
+    /// as a second install. Counters only move up from the seed,
+    /// saturating at `u64::MAX` instead of wrapping.
+    pub(crate) fn with_stats(config: FetchConfig, stats: FetchStats) -> Self {
+        FetchRequester {
+            stats,
+            ..FetchRequester::new(config)
+        }
+    }
+
     /// Queues one repair for fetching at logical time `now`, returning the
     /// requests to send now (this repair's, if a slot is free). Submitting
     /// a repair whose (target, extent) is already tracked — queued, in
@@ -357,14 +370,14 @@ impl FetchRequester {
         let id = response.id();
         let Some(pending) = self.pending.get(&id).copied() else {
             if self.finished.contains(&id) {
-                self.stats.duplicates_ignored += 1;
+                self.stats.duplicates_ignored = self.stats.duplicates_ignored.saturating_add(1);
             } else {
-                self.stats.unknown_responses += 1;
+                self.stats.unknown_responses = self.stats.unknown_responses.saturating_add(1);
             }
             return step;
         };
         if pending.awaiting_install {
-            self.stats.duplicates_ignored += 1;
+            self.stats.duplicates_ignored = self.stats.duplicates_ignored.saturating_add(1);
             return step;
         }
         // A response to a request not yet sent, or naming another source or
@@ -374,7 +387,7 @@ impl FetchRequester {
             || response.source() != pending.repair.source
             || response.extent() != pending.repair.extent
         {
-            self.stats.rejected_responses += 1;
+            self.stats.rejected_responses = self.stats.rejected_responses.saturating_add(1);
             return step;
         }
         match response {
@@ -389,7 +402,7 @@ impl FetchRequester {
                 ..
             } => {
                 if generation != pending.expected_generation || crc32(&payload) != crc {
-                    self.stats.rejected_responses += 1;
+                    self.stats.rejected_responses = self.stats.rejected_responses.saturating_add(1);
                     return step;
                 }
                 let entry = self.pending.get_mut(&id).expect("pending checked above");
@@ -462,9 +475,9 @@ impl FetchRequester {
             let Some(pending) = self.pending.get_mut(&id) else {
                 continue;
             };
-            self.stats.timeouts += 1;
+            self.stats.timeouts = self.stats.timeouts.saturating_add(1);
             if pending.attempts <= self.config.max_retries {
-                self.stats.retries += 1;
+                self.stats.retries = self.stats.retries.saturating_add(1);
                 pending.attempts += 1;
                 pending.deadline = Some(now.saturating_add(self.config.timeout));
                 let request = Self::request(id, pending);
