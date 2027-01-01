@@ -88,8 +88,10 @@ Every replica continuously re-verifies its stored extents (`scrub::scan_batch`):
   Hypothesis: one full pass per replica per day at 1 MiB extents is cheap enough — a
   once-per-second tick at the default budget covers ~86 GiB/day; verify against real
   disk throughput once an on-disk backend exists. Cross-replica repair scheduling
-  exists in this crate (`scrub::RepairScheduler`, below); only the extent-fetch
-  transport and the volume controller driving it remain controller wiring.
+  exists in this crate (`scrub::RepairScheduler`, below), as does the
+  extent-fetch protocol core (`fetch::FetchRequester` / `fetch::respond`);
+  only the transport carrying its messages and the volume controller
+  driving both remain controller wiring.
 - Only stored extents are checked; never-written extents read as zeros and have no bytes
   to rot. The metadata record is CRC-checked on open already (`Error::CorruptMeta`).
 - On CRC mismatch the extent is reported corrupt in the replica's `ReplicaReport` and
@@ -131,8 +133,27 @@ rejoining behind, or an operator request. Safety rules (implemented and tested):
   and succeeded repairs not repeated), and backs a failed or unrepairable
   (target, extent) off exponentially with a cap before re-emitting or re-surfacing
   it. A fresh report showing an extent healthy clears its backoff. The controller
-  still owns feeding reports in, executing batches over the extent-fetch transport,
-  and reporting outcomes back; that wiring is the remaining controller work.
+  still owns feeding reports in and reporting outcomes back; executing a
+  batch is the extent-fetch protocol below, and wiring it to a transport
+  is the remaining controller work.
+- Executing a batch is `fetch::FetchRequester` (sans-IO, caller-supplied
+  logical time): the controller submits a `RepairBatch` with each source's
+  planned extent generation, sends the emitted `FetchRequest`s (source,
+  extent, expected generation) over its transport with a bounded number in
+  flight, and feeds `FetchResponse`s back. The source answers with
+  `fetch::respond` from its local store: a CRC-verified payload, or a typed
+  refusal (wrong node, extent absent, generation mismatch, corrupt — a
+  corrupt extent is never served). The requester re-verifies the payload
+  CRC before emitting a `FetchInstall`, rejects a response naming the
+  wrong source/extent/generation (the repair stays outstanding for its
+  timeout retry, bounded, then fails), and ignores and counts duplicate
+  or late responses so nothing installs twice. A refusal fails the repair
+  at once so the scheduler backs it off and a later plan can pick another
+  source. The controller applies each install to the target with
+  `install_repaired`, confirms it to the requester, and reports the
+  resulting outcome to `RepairScheduler::record_result`. What the
+  controller still owns: the sockets/serialisation, routing requests to
+  sources and installs to targets, and ticking both state machines.
 - Repair installs at the target's own generation and size: it restores bytes without
   moving the write sequence, so chain ordering and ack accounting are unaffected.
 

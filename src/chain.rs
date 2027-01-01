@@ -41,7 +41,8 @@
 //! so bit rot is found by the replica itself instead of waiting for an external controller
 //! to drive [`crate::scrub::scan_batch`]. The report feeds
 //! [`crate::scrub::plan_repairs`] directly; cross-replica repair scheduling and the
-//! extent-fetch transport remain the controller's job.
+//! extent-fetch protocol core live in this crate (`crate::scrub::RepairScheduler`,
+//! `crate::fetch`), and driving them over a transport remains the controller's job.
 
 use crate::extent::{Backend, Error, ExtentId, ExtentStore};
 use crate::scrub::{
@@ -189,9 +190,10 @@ pub enum Output {
     /// extent's own last-write generation for per-extent repair planning. Feed it to
     /// [`crate::scrub::plan_repairs`] together with the other replicas' reports.
     // shortcut: the replica drives its own scrub cadence now, and cross-replica repair
-    // scheduling exists in this crate (`crate::scrub::RepairScheduler`), but the
-    // extent-fetch transport and volume controller in the integration repo remain
-    // unwired (docs/volume-integration.md), revisit when the controller drives them.
+    // scheduling plus the extent-fetch protocol core exist in this crate
+    // (`crate::scrub::RepairScheduler`, `crate::fetch`), but the transport and volume
+    // controller in the integration repo remain unwired (docs/volume-integration.md),
+    // revisit when the controller drives them.
     ScrubReport(ReplicaReport),
 }
 
