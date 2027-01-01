@@ -9,8 +9,9 @@
 //! caller-supplied transport and installs it into the target store.
 //! [`RepairScheduler`] adds cadence on top: it holds the latest report per replica,
 //! drops stale ones, emits rate-limited batches per caller tick, and backs off
-//! failed or unrepairable repairs exponentially. The extent-fetch transport and
-//! the volume controller that drives the scheduler live in the integration repo.
+//! failed or unrepairable repairs exponentially. [`crate::fetch`] is the
+//! sans-IO extent-fetch protocol that executes a batch; the transport and the
+//! volume controller that drives both live in the integration repo.
 //!
 //! Repair safety rules, in order:
 //! * a corrupt extent is never served and never used as a repair source;
