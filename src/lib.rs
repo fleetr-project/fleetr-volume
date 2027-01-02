@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub mod coordinator;
+pub mod coordinator_stats_store;
 pub mod extent;
 pub mod fetch;
 pub mod file_backend;
