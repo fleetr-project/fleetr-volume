@@ -34,8 +34,9 @@
 //! repeatedly or feeding duplicate responses never double-counts. The
 //! counters survive a restart only if the shell persists the
 //! [`RepairCoordinator::stats`] snapshot and seeds the next coordinator
-//! with [`RepairCoordinator::with_stats`]; persisting them is the
-//! shell's job, this crate does no I/O. [`encode_coordinator_stats`] /
+//! with [`RepairCoordinator::with_stats`]; the coordinator itself
+//! does no I/O, and [`crate::coordinator_stats_store`] is the durable
+//! file store a shell persists through. [`encode_coordinator_stats`] /
 //! [`decode_coordinator_stats`] give that snapshot one versioned,
 //! checksummed byte format so shells do not invent their own. Seeding
 //! restores counters only, not scheduler or in-flight state.
@@ -167,7 +168,7 @@ impl std::error::Error for CoordinatorStatsCodecError {}
 // restarts, so a bit flip must not restore as a plausible value.
 const STATS_MAGIC: &[u8; 4] = b"FXCS";
 const STATS_VERSION: u8 = 1;
-const STATS_LEN: usize = 4 + 1 + 10 * 8 + 4;
+pub(crate) const STATS_LEN: usize = 4 + 1 + 10 * 8 + 4;
 
 /// Encodes one stats snapshot for the shell to persist. Infallible:
 /// every field is fixed-size. Decode with
