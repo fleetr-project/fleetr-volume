@@ -9,7 +9,10 @@
 //! caller-supplied transport and installs it into the target store.
 //! [`RepairScheduler`] adds cadence on top: it holds the latest report per replica,
 //! drops stale ones, emits rate-limited batches per caller tick, and backs off
-//! failed or unrepairable repairs exponentially. [`crate::fetch`] is the
+//! failed or unrepairable repairs exponentially. Its full state round-trips
+//! through [`RepairSchedulerSnapshot`] and its versioned codec, so a restart
+//! keeps ingested reports, in-flight repairs, and attempt history instead of
+//! starting empty. [`crate::fetch`] is the
 //! sans-IO extent-fetch protocol that executes a batch, and
 //! [`crate::coordinator::RepairCoordinator`] composes scheduler and
 //! requester; the transport and the volume controller routing its messages
@@ -665,6 +668,66 @@ impl RepairScheduler {
         batch
     }
 
+    /// Copies the scheduler's full state out as plain data, so the shell
+    /// can persist it (see [`encode_repair_scheduler_snapshot`]) and seed
+    /// the next scheduler with [`Self::restore`] after a restart.
+    pub fn snapshot(&self) -> RepairSchedulerSnapshot {
+        RepairSchedulerSnapshot {
+            config: self.config,
+            reports: self
+                .reports
+                .values()
+                .map(|(report, received)| (report.clone(), *received))
+                .collect(),
+            backoff: self
+                .backoff
+                .iter()
+                .map(|(&(target, extent), backoff)| SchedulerBackoffSnapshot {
+                    target,
+                    extent,
+                    failures: backoff.failures,
+                    next_eligible: backoff.next_eligible,
+                })
+                .collect(),
+            in_flight: self.in_flight.iter().copied().collect(),
+            done: self.done.iter().copied().collect(),
+        }
+    }
+
+    /// Rebuilds a scheduler from a [`Self::snapshot`] taken before a
+    /// restart: ingested reports, in-flight repairs, backoff, and
+    /// succeeded-suppression all carry over, so the next [`Self::tick`]
+    /// matches what the original scheduler would have emitted.
+    /// Internally inconsistent state is rejected, never guessed at.
+    pub fn restore(
+        snapshot: RepairSchedulerSnapshot,
+    ) -> Result<Self, RepairSchedulerSnapshotError> {
+        snapshot.validate()?;
+        Ok(RepairScheduler {
+            config: snapshot.config,
+            reports: snapshot
+                .reports
+                .into_iter()
+                .map(|(report, received)| (report.node, (report, received)))
+                .collect(),
+            backoff: snapshot
+                .backoff
+                .into_iter()
+                .map(|entry| {
+                    (
+                        (entry.target, entry.extent),
+                        Backoff {
+                            failures: entry.failures,
+                            next_eligible: entry.next_eligible,
+                        },
+                    )
+                })
+                .collect(),
+            in_flight: snapshot.in_flight.into_iter().collect(),
+            done: snapshot.done.into_iter().collect(),
+        })
+    }
+
     fn is_backing_off(&self, now: u64, key: (NodeId, ExtentId)) -> bool {
         self.backoff
             .get(&key)
@@ -689,6 +752,423 @@ impl RepairScheduler {
             },
         );
     }
+}
+
+/// One (target, extent) backoff entry in a [`RepairSchedulerSnapshot`]:
+/// how many consecutive failures it has seen and the logical time it
+/// becomes eligible again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerBackoffSnapshot {
+    pub target: NodeId,
+    pub extent: ExtentId,
+    pub failures: u32,
+    pub next_eligible: u64,
+}
+
+/// Plain-data snapshot of a [`RepairScheduler`]'s full state: its config,
+/// the latest report per replica with the logical time each was ingested,
+/// per-(target, extent) backoff, in-flight repairs, and succeeded pairs
+/// still suppressed until a fresh report. [`RepairScheduler::snapshot`]
+/// copies it out and [`RepairScheduler::restore`] accepts it back, so a
+/// shell that persists it (via [`encode_repair_scheduler_snapshot`])
+/// carries the scheduler across a restart instead of forgetting ingested
+/// reports, re-issuing in-flight repairs, and losing attempt history.
+///
+/// Entries are in ascending key order (reports by node, backoff /
+/// in-flight / done by (target, extent)), the order the scheduler's maps
+/// iterate in; restore rejects any other order rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairSchedulerSnapshot {
+    pub config: RepairSchedulerConfig,
+    /// Latest report per replica and the logical time it was ingested.
+    pub reports: Vec<(ReplicaReport, u64)>,
+    pub backoff: Vec<SchedulerBackoffSnapshot>,
+    /// Emitted repairs whose result has not been recorded yet, as
+    /// (target, extent) pairs.
+    pub in_flight: Vec<(NodeId, ExtentId)>,
+    /// Succeeded (target, extent) pairs suppressed until a fresh report
+    /// from the target arrives.
+    pub done: Vec<(NodeId, ExtentId)>,
+}
+
+impl RepairSchedulerSnapshot {
+    /// Internal consistency every scheduler state satisfies, checked on
+    /// restore and decode so contradictory bytes are rejected instead of
+    /// guessed at. Deliberately not checked, because live states violate
+    /// them: backoff and done entries may name a target whose report has
+    /// gone stale and been dropped, and an in-flight extent may no longer
+    /// be corrupt in the target's latest report (a fresh report does not
+    /// cancel an in-flight repair).
+    fn validate(&self) -> Result<(), RepairSchedulerSnapshotError> {
+        use RepairSchedulerSnapshotError::Inconsistent;
+        if self.reports.len() > MAX_SCHEDULER_SNAPSHOT_REPORTS
+            || self.backoff.len() > MAX_SCHEDULER_SNAPSHOT_ENTRIES
+            || self.in_flight.len() > MAX_SCHEDULER_SNAPSHOT_ENTRIES
+            || self.done.len() > MAX_SCHEDULER_SNAPSHOT_ENTRIES
+            || self.reports.iter().any(|(report, _)| {
+                report.extent_generations.len() > MAX_SCHEDULER_SNAPSHOT_EXTENTS_PER_REPORT
+                    || report.corrupt.len() > MAX_SCHEDULER_SNAPSHOT_EXTENTS_PER_REPORT
+            })
+        {
+            return Err(RepairSchedulerSnapshotError::CountTooLarge);
+        }
+        if self
+            .reports
+            .windows(2)
+            .any(|pair| pair[0].0.node >= pair[1].0.node)
+        {
+            return Err(Inconsistent("reports not in ascending node order"));
+        }
+        if self
+            .backoff
+            .windows(2)
+            .any(|pair| (pair[0].target, pair[0].extent) >= (pair[1].target, pair[1].extent))
+        {
+            return Err(Inconsistent("backoff not in ascending key order"));
+        }
+        if self.backoff.iter().any(|entry| entry.failures == 0) {
+            return Err(Inconsistent("backoff entry with zero failures"));
+        }
+        for (name, entries) in [("in-flight", &self.in_flight), ("done", &self.done)] {
+            if entries.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(Inconsistent(match name {
+                    "in-flight" => "in-flight not in ascending key order",
+                    _ => "done not in ascending key order",
+                }));
+            }
+        }
+        // An in-flight repair is pruned when its target's report goes
+        // stale, so its target always has a held report; and a pair is
+        // never both in flight and done (recording the result moves it).
+        let held: BTreeSet<NodeId> = self.reports.iter().map(|(report, _)| report.node).collect();
+        if self
+            .in_flight
+            .iter()
+            .any(|(target, _)| !held.contains(target))
+        {
+            return Err(Inconsistent(
+                "in-flight repair for a replica with no report",
+            ));
+        }
+        if self
+            .in_flight
+            .iter()
+            .any(|key| self.done.binary_search(key).is_ok())
+        {
+            return Err(Inconsistent("pair both in flight and done"));
+        }
+        Ok(())
+    }
+}
+
+/// Why decoding or restoring a [`RepairSchedulerSnapshot`] failed. Every
+/// variant is a rejection of the input, never a partially restored
+/// scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairSchedulerSnapshotError {
+    /// The first four bytes are not the scheduler snapshot magic.
+    BadMagic,
+    /// A snapshot of a version this codec does not speak.
+    UnsupportedVersion(u8),
+    /// The input ends before the snapshot is complete.
+    Truncated,
+    /// Bytes follow the end of the snapshot. The codec carries exactly
+    /// one snapshot; framing is the caller's job.
+    TrailingBytes,
+    /// The trailing CRC does not match the snapshot bytes, so the state
+    /// was corrupted in storage or transit.
+    BadChecksum,
+    /// A declared count exceeds its bound, or cannot fit in the bytes
+    /// remaining. Rejected before any allocation sized by the count.
+    CountTooLarge,
+    /// The state contradicts itself (see
+    /// [`RepairSchedulerSnapshot::validate`]); the message names how.
+    Inconsistent(&'static str),
+}
+
+impl std::fmt::Display for RepairSchedulerSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RepairSchedulerSnapshotError::BadMagic => {
+                write!(f, "not a repair scheduler snapshot (bad magic)")
+            }
+            RepairSchedulerSnapshotError::UnsupportedVersion(v) => {
+                write!(f, "unsupported repair scheduler snapshot version {v}")
+            }
+            RepairSchedulerSnapshotError::Truncated => {
+                write!(f, "truncated repair scheduler snapshot")
+            }
+            RepairSchedulerSnapshotError::TrailingBytes => {
+                write!(f, "trailing bytes after repair scheduler snapshot")
+            }
+            RepairSchedulerSnapshotError::BadChecksum => {
+                write!(f, "repair scheduler snapshot checksum mismatch")
+            }
+            RepairSchedulerSnapshotError::CountTooLarge => {
+                write!(f, "repair scheduler snapshot count too large")
+            }
+            RepairSchedulerSnapshotError::Inconsistent(why) => {
+                write!(f, "inconsistent repair scheduler snapshot: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RepairSchedulerSnapshotError {}
+
+/// Maximum replica reports in one scheduler snapshot. Far above any real
+/// replica count; the bound exists so a corrupt count is rejected before
+/// it sizes an allocation.
+pub const MAX_SCHEDULER_SNAPSHOT_REPORTS: usize = 65_536;
+/// Maximum per-report extent entries (generations or corrupt) in one
+/// scheduler snapshot, bounded for the same reason.
+pub const MAX_SCHEDULER_SNAPSHOT_EXTENTS_PER_REPORT: usize = 4_194_304;
+/// Maximum backoff, in-flight, or done entries in one scheduler snapshot,
+/// bounded for the same reason.
+pub const MAX_SCHEDULER_SNAPSHOT_ENTRIES: usize = 1_048_576;
+
+// Snapshot format, version 1, following the coordinator stats codec
+// (`crate::coordinator`). All integers little-endian, fixed width; every
+// count is a u32 checked against its bound and against the bytes
+// remaining before it sizes an allocation:
+//
+//   magic "FXRS" (4) | version u8 = 1 |
+//   config: rate_limit u64, max_report_age u64, base_backoff u64,
+//     max_backoff u64 |
+//   reports: count u32, each: node u64, generation u64, received u64,
+//     extent_generations count u32 + (extent u64, generation u64)*,
+//     corrupt count u32 + extent u64* |
+//   backoff: count u32 + (target u64, extent u64, failures u32,
+//     next_eligible u64)* |
+//   in_flight: count u32 + (target u64, extent u64)* |
+//   done: count u32 + (target u64, extent u64)* |
+//   crc32 u32 over every preceding byte
+//
+// The CRC trailer makes a corrupted field a typed rejection instead of
+// a silently wrong restored scheduler, exactly as in the stats codec.
+const SCHEDULER_MAGIC: &[u8; 4] = b"FXRS";
+const SCHEDULER_VERSION: u8 = 1;
+
+/// Encodes one scheduler snapshot for the shell to persist. Decode with
+/// [`decode_repair_scheduler_snapshot`] and restore with
+/// [`RepairScheduler::restore`].
+pub fn encode_repair_scheduler_snapshot(snapshot: &RepairSchedulerSnapshot) -> Vec<u8> {
+    fn count(v: &mut Vec<u8>, n: usize) {
+        // A snapshot built from a live scheduler holds its state in
+        // memory already, so no count approaches u32::MAX entries.
+        v.extend_from_slice(&u32::try_from(n).expect("count fits u32").to_le_bytes());
+    }
+    let mut v = Vec::new();
+    v.extend_from_slice(SCHEDULER_MAGIC);
+    v.push(SCHEDULER_VERSION);
+    for n in [
+        snapshot.config.rate_limit as u64,
+        snapshot.config.max_report_age,
+        snapshot.config.base_backoff,
+        snapshot.config.max_backoff,
+    ] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    count(&mut v, snapshot.reports.len());
+    for (report, received) in &snapshot.reports {
+        v.extend_from_slice(&report.node.0.to_le_bytes());
+        v.extend_from_slice(&report.generation.to_le_bytes());
+        v.extend_from_slice(&received.to_le_bytes());
+        count(&mut v, report.extent_generations.len());
+        for (extent, generation) in &report.extent_generations {
+            v.extend_from_slice(&extent.0.to_le_bytes());
+            v.extend_from_slice(&generation.to_le_bytes());
+        }
+        count(&mut v, report.corrupt.len());
+        for extent in &report.corrupt {
+            v.extend_from_slice(&extent.0.to_le_bytes());
+        }
+    }
+    count(&mut v, snapshot.backoff.len());
+    for entry in &snapshot.backoff {
+        v.extend_from_slice(&entry.target.0.to_le_bytes());
+        v.extend_from_slice(&entry.extent.0.to_le_bytes());
+        v.extend_from_slice(&entry.failures.to_le_bytes());
+        v.extend_from_slice(&entry.next_eligible.to_le_bytes());
+    }
+    for entries in [&snapshot.in_flight, &snapshot.done] {
+        count(&mut v, entries.len());
+        for (target, extent) in entries {
+            v.extend_from_slice(&target.0.to_le_bytes());
+            v.extend_from_slice(&extent.0.to_le_bytes());
+        }
+    }
+    let crc = crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// Bounds-checked cursor over snapshot bytes. Every read is checked
+/// against the bytes remaining, and every count against its bound and
+/// the minimum entry size, before any allocation it could size.
+struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl SnapshotReader<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Result<&[u8], RepairSchedulerSnapshotError> {
+        if self.remaining() < n {
+            return Err(RepairSchedulerSnapshotError::Truncated);
+        }
+        let taken = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(taken)
+    }
+
+    fn u32(&mut self) -> Result<u32, RepairSchedulerSnapshotError> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
+    }
+
+    fn u64(&mut self) -> Result<u64, RepairSchedulerSnapshotError> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+
+    /// Reads a count and rejects it, before allocation, when it exceeds
+    /// `max` or when `count` minimum-size entries cannot fit in the
+    /// bytes remaining.
+    fn count(
+        &mut self,
+        max: usize,
+        min_entry_bytes: usize,
+    ) -> Result<usize, RepairSchedulerSnapshotError> {
+        let count = self.u32()? as usize;
+        let fits = count
+            .checked_mul(min_entry_bytes)
+            .is_some_and(|needed| needed <= self.remaining());
+        if count > max || !fits {
+            return Err(RepairSchedulerSnapshotError::CountTooLarge);
+        }
+        Ok(count)
+    }
+}
+
+/// Decodes one scheduler snapshot. Bad magic, an unsupported version,
+/// truncation, trailing bytes, a checksum mismatch, an oversized count,
+/// and internally inconsistent state are all typed errors; no input
+/// panics or drives an allocation beyond its own size.
+pub fn decode_repair_scheduler_snapshot(
+    bytes: &[u8],
+) -> Result<RepairSchedulerSnapshot, RepairSchedulerSnapshotError> {
+    use RepairSchedulerSnapshotError as Error;
+    // Name a wrong magic/version when enough header is present, so a
+    // foreign buffer is not misreported as a short snapshot.
+    if bytes.len() >= 4 && &bytes[..4] != SCHEDULER_MAGIC {
+        return Err(Error::BadMagic);
+    }
+    if bytes.len() >= 5 && bytes[4] != SCHEDULER_VERSION {
+        return Err(Error::UnsupportedVersion(bytes[4]));
+    }
+    if bytes.len() < 5 {
+        return Err(Error::Truncated);
+    }
+    let mut reader = SnapshotReader { bytes, pos: 5 };
+    let rate_limit = usize::try_from(reader.u64()?)
+        .map_err(|_| Error::Inconsistent("rate limit does not fit usize"))?;
+    let config = RepairSchedulerConfig {
+        rate_limit,
+        max_report_age: reader.u64()?,
+        base_backoff: reader.u64()?,
+        max_backoff: reader.u64()?,
+    };
+    // Minimum report entry: node, generation, received, two counts.
+    let report_count = reader.count(MAX_SCHEDULER_SNAPSHOT_REPORTS, 8 + 8 + 8 + 4 + 4)?;
+    let mut reports = Vec::with_capacity(report_count);
+    for _ in 0..report_count {
+        let node = NodeId(reader.u64()?);
+        let generation = reader.u64()?;
+        let received = reader.u64()?;
+        let generation_count = reader.count(MAX_SCHEDULER_SNAPSHOT_EXTENTS_PER_REPORT, 8 + 8)?;
+        let mut extent_generations = BTreeMap::new();
+        let mut previous = None;
+        for _ in 0..generation_count {
+            let extent = ExtentId(reader.u64()?);
+            let extent_generation = reader.u64()?;
+            if previous.is_some_and(|p| p >= extent) {
+                return Err(Error::Inconsistent(
+                    "extent generations not in ascending order",
+                ));
+            }
+            previous = Some(extent);
+            extent_generations.insert(extent, extent_generation);
+        }
+        let corrupt_count = reader.count(MAX_SCHEDULER_SNAPSHOT_EXTENTS_PER_REPORT, 8)?;
+        let mut corrupt = BTreeSet::new();
+        let mut previous = None;
+        for _ in 0..corrupt_count {
+            let extent = ExtentId(reader.u64()?);
+            if previous.is_some_and(|p| p >= extent) {
+                return Err(Error::Inconsistent(
+                    "corrupt extents not in ascending order",
+                ));
+            }
+            previous = Some(extent);
+            corrupt.insert(extent);
+        }
+        reports.push((
+            ReplicaReport {
+                node,
+                generation,
+                extent_generations,
+                corrupt,
+            },
+            received,
+        ));
+    }
+    let backoff_count = reader.count(MAX_SCHEDULER_SNAPSHOT_ENTRIES, 8 + 8 + 4 + 8)?;
+    let mut backoff = Vec::with_capacity(backoff_count);
+    for _ in 0..backoff_count {
+        backoff.push(SchedulerBackoffSnapshot {
+            target: NodeId(reader.u64()?),
+            extent: ExtentId(reader.u64()?),
+            failures: reader.u32()?,
+            next_eligible: reader.u64()?,
+        });
+    }
+    let mut key_sets = Vec::new();
+    for _ in 0..2 {
+        let entry_count = reader.count(MAX_SCHEDULER_SNAPSHOT_ENTRIES, 8 + 8)?;
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            entries.push((NodeId(reader.u64()?), ExtentId(reader.u64()?)));
+        }
+        key_sets.push(entries);
+    }
+    let done = key_sets.pop().expect("two key sets");
+    let in_flight = key_sets.pop().expect("two key sets");
+    // Exactly the CRC trailer may remain.
+    if reader.remaining() < 4 {
+        return Err(Error::Truncated);
+    }
+    if reader.remaining() > 4 {
+        return Err(Error::TrailingBytes);
+    }
+    let stored = reader.u32()?;
+    if crc32(&bytes[..bytes.len() - 4]) != stored {
+        return Err(Error::BadChecksum);
+    }
+    let snapshot = RepairSchedulerSnapshot {
+        config,
+        reports,
+        backoff,
+        in_flight,
+        done,
+    };
+    snapshot.validate()?;
+    Ok(snapshot)
 }
 
 /// Plain-data locality signal for one replica, for scheduler scoring.
@@ -1658,5 +2138,189 @@ mod tests {
         assert!(first.iter().any(|b| !b.repairs.is_empty()));
         assert!(first.iter().any(|b| b.backing_off > 0));
         assert!(first.iter().any(|b| b.stale_reports_dropped > 0));
+    }
+
+    /// A scheduler holding every kind of state at once: reports for nodes
+    /// 1 and 2, extent 0 backing off after a failure, extent 1 done after
+    /// a success, extents 2 and 3 in flight, extent 4 not yet emitted.
+    fn scheduler_with_all_state() -> RepairScheduler {
+        let mut sched = scheduler(2, 1_000);
+        ingest_pair(&mut sched, 0, &[0, 1, 2, 3, 4]);
+        let batch = sched.tick(0);
+        assert_eq!(batch.repairs.len(), 2);
+        sched.record_result(0, batch.repairs[0], RepairResult::Failed);
+        sched.record_result(0, batch.repairs[1], RepairResult::Succeeded);
+        let batch = sched.tick(1);
+        assert_eq!(
+            batch.repairs.iter().map(|r| r.extent).collect::<Vec<_>>(),
+            vec![ExtentId(2), ExtentId(3)]
+        );
+        assert_eq!((batch.deferred, batch.backing_off), (1, 1));
+        sched
+    }
+
+    #[test]
+    fn scheduler_snapshot_round_trips_and_ticks_identically() {
+        let mut original = scheduler_with_all_state();
+        let snapshot = original.snapshot();
+        // The snapshot really carries every state kind, so the equality
+        // below cannot pass vacuously on an empty scheduler.
+        assert_eq!(snapshot.reports.len(), 2);
+        assert_eq!(
+            snapshot.backoff,
+            vec![SchedulerBackoffSnapshot {
+                target: NodeId(2),
+                extent: ExtentId(0),
+                failures: 1,
+                next_eligible: 10,
+            }]
+        );
+        assert_eq!(
+            snapshot.in_flight,
+            vec![(NodeId(2), ExtentId(2)), (NodeId(2), ExtentId(3))]
+        );
+        assert_eq!(snapshot.done, vec![(NodeId(2), ExtentId(1))]);
+
+        let bytes = encode_repair_scheduler_snapshot(&snapshot);
+        let decoded = decode_repair_scheduler_snapshot(&bytes).unwrap();
+        assert_eq!(decoded, snapshot);
+        let mut restored = RepairScheduler::restore(decoded).unwrap();
+        assert_eq!(restored.snapshot(), snapshot);
+
+        // Tick equivalence across the backoff boundary: extent 4 emits
+        // next, extent 0 stays suppressed until t=10, and the in-flight
+        // and done extents are never re-emitted. A restore that dropped
+        // any state kind would diverge on at least one of these ticks.
+        for now in [2, 9, 10, 11] {
+            assert_eq!(
+                restored.tick(now),
+                original.tick(now),
+                "tick at {now} diverged after restore"
+            );
+        }
+        assert_eq!(restored.snapshot(), original.snapshot());
+
+        // An empty scheduler round-trips too, config included.
+        let empty = scheduler(3, 42);
+        let bytes = encode_repair_scheduler_snapshot(&empty.snapshot());
+        let restored =
+            RepairScheduler::restore(decode_repair_scheduler_snapshot(&bytes).unwrap()).unwrap();
+        assert_eq!(restored.snapshot(), empty.snapshot());
+        assert_eq!(restored.snapshot().config.rate_limit, 3);
+    }
+
+    #[test]
+    fn scheduler_snapshot_codec_rejects_corrupt_input() {
+        let snapshot = scheduler_with_all_state().snapshot();
+        let bytes = encode_repair_scheduler_snapshot(&snapshot);
+        use RepairSchedulerSnapshotError as Error;
+
+        // Every proper prefix is rejected, never a partial snapshot.
+        for len in 0..bytes.len() {
+            assert!(
+                decode_repair_scheduler_snapshot(&bytes[..len]).is_err(),
+                "prefix of {len} bytes decoded"
+            );
+        }
+        // Trailing bytes: the codec carries exactly one snapshot.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_repair_scheduler_snapshot(&trailing),
+            Err(Error::TrailingBytes)
+        );
+        // Bad magic and unknown version are named, not misreported.
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            decode_repair_scheduler_snapshot(&bad_magic),
+            Err(Error::BadMagic)
+        );
+        let mut bad_version = bytes.clone();
+        bad_version[4] = SCHEDULER_VERSION + 1;
+        assert_eq!(
+            decode_repair_scheduler_snapshot(&bad_version),
+            Err(Error::UnsupportedVersion(SCHEDULER_VERSION + 1))
+        );
+        // A flipped payload byte (inside the first report's generation)
+        // is caught by the checksum, not restored as plausible state.
+        let mut flipped = bytes.clone();
+        flipped[5 + 32 + 4 + 8] ^= 0xFF;
+        assert_eq!(
+            decode_repair_scheduler_snapshot(&flipped),
+            Err(Error::BadChecksum)
+        );
+        // No single-byte flip anywhere decodes: header, counts, payload,
+        // and CRC alike are all covered.
+        for at in 0..bytes.len() {
+            let mut mutated = bytes.clone();
+            mutated[at] ^= 0xFF;
+            assert!(
+                decode_repair_scheduler_snapshot(&mutated).is_err(),
+                "flip at byte {at} decoded"
+            );
+        }
+        // Oversized counts are rejected before allocation: the reports
+        // count (after magic, version, and the 32 config bytes) set past
+        // its bound, and to u32::MAX, both fail as CountTooLarge even
+        // though the rest of the buffer is a valid snapshot.
+        for count in [MAX_SCHEDULER_SNAPSHOT_REPORTS as u32 + 1, u32::MAX] {
+            let mut oversized = bytes.clone();
+            oversized[5 + 32..5 + 32 + 4].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(
+                decode_repair_scheduler_snapshot(&oversized),
+                Err(Error::CountTooLarge),
+                "count {count} not rejected as too large"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_restore_rejects_inconsistent_state() {
+        use RepairSchedulerSnapshotError as Error;
+        let snapshot = scheduler_with_all_state().snapshot();
+
+        // In-flight repair for a replica with no held report.
+        let mut bad = snapshot.clone();
+        bad.in_flight.push((NodeId(99), ExtentId(0)));
+        assert!(matches!(
+            RepairScheduler::restore(bad.clone()),
+            Err(Error::Inconsistent(_))
+        ));
+        // The same contradiction arriving as bytes is rejected on decode,
+        // checksum notwithstanding (the encoder wrote a valid CRC).
+        assert!(matches!(
+            decode_repair_scheduler_snapshot(&encode_repair_scheduler_snapshot(&bad)),
+            Err(Error::Inconsistent(_))
+        ));
+        // A pair both in flight and done.
+        let mut bad = snapshot.clone();
+        bad.done.push((NodeId(2), ExtentId(2)));
+        bad.done.sort();
+        assert!(matches!(
+            RepairScheduler::restore(bad),
+            Err(Error::Inconsistent(_))
+        ));
+        // Backoff with zero failures never occurs in a live scheduler.
+        let mut bad = snapshot.clone();
+        bad.backoff[0].failures = 0;
+        assert!(matches!(
+            RepairScheduler::restore(bad),
+            Err(Error::Inconsistent(_))
+        ));
+        // Duplicate / out-of-order entries are not guessed at.
+        let mut bad = snapshot.clone();
+        bad.in_flight.reverse();
+        assert!(matches!(
+            RepairScheduler::restore(bad),
+            Err(Error::Inconsistent(_))
+        ));
+        let mut bad = snapshot;
+        let duplicate = bad.reports[0].clone();
+        bad.reports.push(duplicate);
+        assert!(matches!(
+            RepairScheduler::restore(bad),
+            Err(Error::Inconsistent(_))
+        ));
     }
 }
