@@ -15,6 +15,10 @@
 //! tail applied it). Reads are served by the tail, so a read issued after a write was acked
 //! observes it. `Flush` is answered once every write received before it has completed.
 //!
+//! In-flight state is bounded (see the `MAX_INFLIGHT_*` constants): a request past a cap is
+//! refused at once with [`code::BUSY`], never queued, and already-accepted requests are
+//! unaffected. Capacity frees as completions arrive, so a refused client can retry then.
+//!
 //! The server never touches sockets, files or clocks. The caller delivers
 //! [`Output::Head`] to the head replica and [`Output::Tail`] to the tail replica, and feeds the
 //! replicas' outputs back as [`Input::HeadOutput`] / [`Input::TailOutput`], in the order the
@@ -32,6 +36,29 @@ pub const MAX_FRAME_BODY: usize = 16 << 20;
 const BODY_HEADER: usize = 1 + 1 + 8;
 /// Largest data payload of a read response or write request.
 pub const MAX_DATA: usize = MAX_FRAME_BODY - BODY_HEADER - 8;
+
+// In-flight caps. A waiter itself is tiny, but each accepted write also hands its payload
+// (up to MAX_DATA, ~16 MiB) to the chain, which must carry it head to tail before the write
+// completes; 256 writes in flight is already far more pipelining than a chain of that frame
+// size can drain usefully, and it bounds the token set each flush clones. Reads are answered
+// synchronously by the tail, so a deep read queue only exists while the tail is stuck; the
+// same 256 bounds it. A flush clones the in-flight write token set, so flushes get a smaller
+// cap: 64 flushes x 256 tokens is 16K token copies worst case. The per-client caps are a
+// quarter of each total, so one pipelining client cannot starve the others: at least four
+// clients can each fill their share before the total binds. Past any cap the request is
+// refused with `code::BUSY` instead of being queued.
+/// Most writes in flight on one server, across all clients.
+pub const MAX_INFLIGHT_WRITES: usize = 256;
+/// Most writes in flight for one client.
+pub const MAX_INFLIGHT_WRITES_PER_CLIENT: usize = MAX_INFLIGHT_WRITES / 4;
+/// Most reads in flight on one server, across all clients.
+pub const MAX_INFLIGHT_READS: usize = 256;
+/// Most reads in flight for one client.
+pub const MAX_INFLIGHT_READS_PER_CLIENT: usize = MAX_INFLIGHT_READS / 4;
+/// Most flushes waiting on one server, across all clients.
+pub const MAX_INFLIGHT_FLUSHES: usize = 64;
+/// Most flushes waiting for one client.
+pub const MAX_INFLIGHT_FLUSHES_PER_CLIENT: usize = MAX_INFLIGHT_FLUSHES / 4;
 
 const K_READ: u8 = 1;
 const K_WRITE: u8 = 2;
@@ -60,6 +87,10 @@ pub mod code {
     pub const UNAVAILABLE: u16 = 4;
     /// Any other storage error.
     pub const INTERNAL: u16 = 5;
+    /// Too many requests of this kind are already in flight (a `MAX_INFLIGHT_*` cap);
+    /// the request was not accepted or queued. Retry after earlier requests complete.
+    /// Distinct from `UNAVAILABLE`, which means the chain itself cannot serve now.
+    pub const BUSY: u16 = 6;
 }
 
 /// A server response.
@@ -268,6 +299,16 @@ impl ShareServer {
         self.writes.len()
     }
 
+    /// Reads handed to the tail that are not yet answered.
+    pub fn inflight_reads(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Flushes waiting for earlier writes to complete.
+    pub fn inflight_flushes(&self) -> usize {
+        self.flushes.len()
+    }
+
     fn reply(w: Waiter, resp: Response) -> Output {
         Output::Reply {
             client: w.client,
@@ -296,6 +337,12 @@ impl ShareServer {
                     out.push(Self::reply(w, Response::Err(code::OUT_OF_RANGE)));
                     return;
                 }
+                // Bounded by the caps, so counting this client's waiters is cheap.
+                let mine = self.reads.iter().filter(|r| r.client == w.client).count();
+                if self.reads.len() >= MAX_INFLIGHT_READS || mine >= MAX_INFLIGHT_READS_PER_CLIENT {
+                    out.push(Self::reply(w, Response::Err(code::BUSY)));
+                    return;
+                }
                 self.reads.push_back(w);
                 out.push(Output::Tail(chain::Input::Read {
                     offset,
@@ -305,6 +352,19 @@ impl ShareServer {
             Request::Write { offset, data } => {
                 if data.is_empty() {
                     out.push(Self::reply(w, Response::Err(code::EMPTY_WRITE)));
+                    return;
+                }
+                let mine = self
+                    .writes
+                    .values()
+                    .filter(|r| r.client == w.client)
+                    .count();
+                if self.writes.len() >= MAX_INFLIGHT_WRITES
+                    || mine >= MAX_INFLIGHT_WRITES_PER_CLIENT
+                {
+                    // Refused before a token is spent or anything reaches the head, so the
+                    // client can retry the same write later without ambiguity.
+                    out.push(Self::reply(w, Response::Err(code::BUSY)));
                     return;
                 }
                 let token = self.next_token;
@@ -319,12 +379,25 @@ impl ShareServer {
             Request::Flush => {
                 if self.writes.is_empty() {
                     out.push(Self::reply(w, Response::Ok));
-                } else {
-                    self.flushes.push(Flush {
-                        waiter: w,
-                        waiting_for: self.writes.keys().copied().collect(),
-                    });
+                    return;
                 }
+                let mine = self
+                    .flushes
+                    .iter()
+                    .filter(|f| f.waiter.client == w.client)
+                    .count();
+                if self.flushes.len() >= MAX_INFLIGHT_FLUSHES
+                    || mine >= MAX_INFLIGHT_FLUSHES_PER_CLIENT
+                {
+                    // Only the flush is refused; the writes it would have waited for stay
+                    // in flight and still complete, and a retried flush then sees them done.
+                    out.push(Self::reply(w, Response::Err(code::BUSY)));
+                    return;
+                }
+                self.flushes.push(Flush {
+                    waiter: w,
+                    waiting_for: self.writes.keys().copied().collect(),
+                });
             }
         }
     }
@@ -738,5 +811,187 @@ mod tests {
             ]
         );
         assert_eq!(server.inflight_writes(), 0);
+    }
+
+    /// Submits one request directly to a server (no replicas): returns its outputs.
+    fn submit(server: &mut ShareServer, client: u64, id: u64, req: Request) -> Vec<Output> {
+        server.step(Input::Request {
+            client: ClientId(client),
+            id,
+            req,
+        })
+    }
+
+    fn only_reply(outs: &[Output]) -> Option<(ClientId, u64, &Response)> {
+        match outs {
+            [Output::Reply { client, id, resp }] => Some((*client, *id, resp)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn write_caps_refuse_with_busy_and_recover_after_completion() {
+        let mut server = ShareServer::new();
+        // Client 1 fills its per-client share; nothing completes (the chain is stuck).
+        for id in 0..MAX_INFLIGHT_WRITES_PER_CLIENT as u64 {
+            let outs = submit(&mut server, 1, id, write(0, b"data"));
+            assert!(
+                matches!(outs[..], [Output::Head(_)]),
+                "write {id} refused early"
+            );
+        }
+        // Past the per-client cap: explicit BUSY, and nothing reaches the head.
+        let outs = submit(&mut server, 1, 999, write(0, b"data"));
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(1), 999, &Response::Err(code::BUSY)))
+        );
+        assert_eq!(server.inflight_writes(), MAX_INFLIGHT_WRITES_PER_CLIENT);
+        // Another client is not starved by client 1: it can fill its own share too.
+        for client in 2..=4u64 {
+            for id in 0..MAX_INFLIGHT_WRITES_PER_CLIENT as u64 {
+                let outs = submit(&mut server, client, id, write(0, b"data"));
+                assert!(matches!(outs[..], [Output::Head(_)]));
+            }
+        }
+        assert_eq!(server.inflight_writes(), MAX_INFLIGHT_WRITES);
+        // The total cap now refuses even a client with nothing in flight.
+        let outs = submit(&mut server, 5, 1, write(0, b"data"));
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(5), 1, &Response::Err(code::BUSY)))
+        );
+        // An accepted write still completes normally past the cap (token 0 is client 1's
+        // first), and the freed slot lets both the total and client 1 accept again.
+        let outs = server.step(Input::HeadOutput(chain::Output::WriteComplete {
+            seq: 0,
+            token: Some(0),
+        }));
+        assert_eq!(only_reply(&outs), Some((ClientId(1), 0, &Response::Ok)));
+        let outs = submit(&mut server, 1, 1000, write(0, b"data"));
+        assert!(
+            matches!(outs[..], [Output::Head(_)]),
+            "capacity did not recover"
+        );
+        assert_eq!(server.inflight_writes(), MAX_INFLIGHT_WRITES);
+    }
+
+    #[test]
+    fn read_caps_refuse_with_busy_and_recover_after_completion() {
+        let mut server = ShareServer::new();
+        let read = || Request::Read { offset: 0, len: 4 };
+        for id in 0..MAX_INFLIGHT_READS_PER_CLIENT as u64 {
+            let outs = submit(&mut server, 1, id, read());
+            assert!(
+                matches!(outs[..], [Output::Tail(_)]),
+                "read {id} refused early"
+            );
+        }
+        // Past the per-client cap: explicit BUSY, and nothing reaches the tail.
+        let outs = submit(&mut server, 1, 999, read());
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(1), 999, &Response::Err(code::BUSY)))
+        );
+        assert_eq!(server.inflight_reads(), MAX_INFLIGHT_READS_PER_CLIENT);
+        for client in 2..=4u64 {
+            for id in 0..MAX_INFLIGHT_READS_PER_CLIENT as u64 {
+                let outs = submit(&mut server, client, id, read());
+                assert!(matches!(outs[..], [Output::Tail(_)]));
+            }
+        }
+        assert_eq!(server.inflight_reads(), MAX_INFLIGHT_READS);
+        // The total cap refuses a fresh client too.
+        let outs = submit(&mut server, 5, 1, read());
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(5), 1, &Response::Err(code::BUSY)))
+        );
+        // The oldest accepted read still answers normally (FIFO: client 1, id 0), and the
+        // freed slot is usable again by the refused client.
+        let outs = server.step(Input::TailOutput(chain::Output::ReadDone(Ok(
+            b"data".to_vec()
+        ))));
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(1), 0, &Response::Data(b"data".to_vec())))
+        );
+        let outs = submit(&mut server, 5, 2, read());
+        assert!(
+            matches!(outs[..], [Output::Tail(_)]),
+            "capacity did not recover"
+        );
+        assert_eq!(server.inflight_reads(), MAX_INFLIGHT_READS);
+    }
+
+    #[test]
+    fn flush_caps_refuse_with_busy_without_losing_writes_and_recover() {
+        let mut server = ShareServer::new();
+        // One write in flight (token 0); flushes wait for it.
+        let outs = submit(&mut server, 1, 0, write(0, b"data"));
+        assert!(matches!(outs[..], [Output::Head(_)]));
+        for id in 1..=MAX_INFLIGHT_FLUSHES_PER_CLIENT as u64 {
+            let outs = submit(&mut server, 1, id, Request::Flush);
+            assert!(outs.is_empty(), "flush {id} answered or refused early");
+        }
+        // Past the per-client cap the flush is refused explicitly...
+        let outs = submit(&mut server, 1, 999, Request::Flush);
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(1), 999, &Response::Err(code::BUSY)))
+        );
+        assert_eq!(server.inflight_flushes(), MAX_INFLIGHT_FLUSHES_PER_CLIENT);
+        // ...while other clients fill the rest of the total.
+        for client in 2..=4u64 {
+            for id in 0..MAX_INFLIGHT_FLUSHES_PER_CLIENT as u64 {
+                let outs = submit(&mut server, client, id, Request::Flush);
+                assert!(outs.is_empty());
+            }
+        }
+        assert_eq!(server.inflight_flushes(), MAX_INFLIGHT_FLUSHES);
+        let outs = submit(&mut server, 5, 1, Request::Flush);
+        assert_eq!(
+            only_reply(&outs),
+            Some((ClientId(5), 1, &Response::Err(code::BUSY)))
+        );
+        // A second write arrives, then the first completes: every accepted flush answers
+        // Ok (the refused flushes did not lose or block the writes), the second write is
+        // untouched, and flush capacity is free again while it is still in flight.
+        let outs = submit(&mut server, 2, 100, write(4, b"more"));
+        assert!(matches!(outs[..], [Output::Head(_)]));
+        let outs = server.step(Input::HeadOutput(chain::Output::WriteComplete {
+            seq: 0,
+            token: Some(0),
+        }));
+        let replies: Vec<_> = outs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Reply { client, id, resp } => Some((*client, *id, resp.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies.len(),
+            1 + MAX_INFLIGHT_FLUSHES,
+            "write plus every flush"
+        );
+        assert_eq!(replies[0], (ClientId(1), 0, Response::Ok));
+        assert!(replies[1..].iter().all(|(_, _, r)| *r == Response::Ok));
+        assert!(
+            !replies.iter().any(|(_, id, _)| *id == 999),
+            "refused flush must not later answer Ok"
+        );
+        assert_eq!(server.inflight_flushes(), 0);
+        assert_eq!(server.inflight_writes(), 1);
+        // Capacity recovered: a new flush is accepted and waits for the remaining write.
+        let outs = submit(&mut server, 5, 2, Request::Flush);
+        assert!(outs.is_empty(), "flush after recovery was refused");
+        let outs = server.step(Input::HeadOutput(chain::Output::WriteComplete {
+            seq: 1,
+            token: Some(1),
+        }));
+        assert_eq!(outs.len(), 2, "remaining write and its flush");
+        assert_eq!(server.inflight_writes(), 0);
+        assert_eq!(server.inflight_flushes(), 0);
     }
 }
