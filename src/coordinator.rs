@@ -35,11 +35,13 @@
 //! counters survive a restart only if the shell persists the
 //! [`RepairCoordinator::stats`] snapshot and seeds the next coordinator
 //! with [`RepairCoordinator::with_stats`]; persisting them is the
-//! shell's job, this crate does no I/O. Seeding restores counters only,
-//! not scheduler or in-flight state.
+//! shell's job, this crate does no I/O. [`encode_coordinator_stats`] /
+//! [`decode_coordinator_stats`] give that snapshot one versioned,
+//! checksummed byte format so shells do not invent their own. Seeding
+//! restores counters only, not scheduler or in-flight state.
 
 use crate::chain::NodeId;
-use crate::extent::{Error, ExtentId};
+use crate::extent::{crc32, Error, ExtentId};
 use crate::fetch::{
     FetchConfig, FetchInstall, FetchOutcome, FetchRequest, FetchRequester, FetchResponse,
     FetchStats, FetchStep,
@@ -106,6 +108,144 @@ pub struct CoordinatorStats {
     /// The composed requester's counters (duplicates, rejections, expired
     /// attempts, retries) at snapshot time.
     pub fetch: FetchStats,
+}
+
+/// Why decoding a [`CoordinatorStats`] snapshot failed. Every variant is
+/// a rejection of the bytes, never a partially decoded snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorStatsCodecError {
+    /// The first four bytes are not the stats snapshot magic.
+    BadMagic,
+    /// A snapshot of a version this codec does not speak.
+    UnsupportedVersion(u8),
+    /// The input ends before the fixed-size snapshot is complete.
+    Truncated,
+    /// Bytes follow the end of the snapshot. The codec carries exactly
+    /// one snapshot; framing is the caller's job.
+    TrailingBytes,
+    /// The trailing CRC does not match the snapshot bytes, so a counter
+    /// (or the header) was corrupted in storage or transit.
+    BadChecksum,
+}
+
+impl std::fmt::Display for CoordinatorStatsCodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoordinatorStatsCodecError::BadMagic => {
+                write!(f, "not a coordinator stats snapshot (bad magic)")
+            }
+            CoordinatorStatsCodecError::UnsupportedVersion(v) => {
+                write!(f, "unsupported coordinator stats snapshot version {v}")
+            }
+            CoordinatorStatsCodecError::Truncated => {
+                write!(f, "truncated coordinator stats snapshot")
+            }
+            CoordinatorStatsCodecError::TrailingBytes => {
+                write!(f, "trailing bytes after coordinator stats snapshot")
+            }
+            CoordinatorStatsCodecError::BadChecksum => {
+                write!(f, "coordinator stats snapshot checksum mismatch")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CoordinatorStatsCodecError {}
+
+// Snapshot format, version 1, following the fetch wire codec
+// (`crate::fetch`). All integers little-endian, fixed width, no length
+// fields, so decoding allocates nothing sized by untrusted input:
+//
+//   magic "FXCS" (4) | version u8 = 1 | counters (u64 each, in order):
+//   installs, failures, refusals, timeouts, unrepairable,
+//   fetch.duplicates_ignored, fetch.rejected_responses,
+//   fetch.unknown_responses, fetch.timeouts, fetch.retries |
+//   crc32 u32 over every preceding byte
+//
+// The CRC trailer is what makes a corrupted counter a typed rejection
+// instead of a silently wrong seed: counters are persisted across
+// restarts, so a bit flip must not restore as a plausible value.
+const STATS_MAGIC: &[u8; 4] = b"FXCS";
+const STATS_VERSION: u8 = 1;
+const STATS_LEN: usize = 4 + 1 + 10 * 8 + 4;
+
+/// Encodes one stats snapshot for the shell to persist. Infallible:
+/// every field is fixed-size. Decode with
+/// [`decode_coordinator_stats`] and seed the next coordinator with
+/// [`RepairCoordinator::with_stats`].
+pub fn encode_coordinator_stats(stats: &CoordinatorStats) -> Vec<u8> {
+    let mut v = Vec::with_capacity(STATS_LEN);
+    v.extend_from_slice(STATS_MAGIC);
+    v.push(STATS_VERSION);
+    for n in [
+        stats.installs,
+        stats.failures,
+        stats.refusals,
+        stats.timeouts,
+        stats.unrepairable,
+        stats.fetch.duplicates_ignored,
+        stats.fetch.rejected_responses,
+        stats.fetch.unknown_responses,
+        stats.fetch.timeouts,
+        stats.fetch.retries,
+    ] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    let crc = crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// Decodes one stats snapshot. Bad magic, an unsupported version,
+/// truncation, trailing bytes, and a checksum mismatch are all typed
+/// errors; no input panics or drives an allocation.
+pub fn decode_coordinator_stats(
+    bytes: &[u8],
+) -> Result<CoordinatorStats, CoordinatorStatsCodecError> {
+    if bytes.len() < STATS_LEN {
+        // Still name a wrong magic/version when enough header is present,
+        // so a foreign buffer is not misreported as a short snapshot.
+        if bytes.len() >= 4 && &bytes[..4] != STATS_MAGIC {
+            return Err(CoordinatorStatsCodecError::BadMagic);
+        }
+        if bytes.len() >= 5 && bytes[4] != STATS_VERSION {
+            return Err(CoordinatorStatsCodecError::UnsupportedVersion(bytes[4]));
+        }
+        return Err(CoordinatorStatsCodecError::Truncated);
+    }
+    if &bytes[..4] != STATS_MAGIC {
+        return Err(CoordinatorStatsCodecError::BadMagic);
+    }
+    if bytes[4] != STATS_VERSION {
+        return Err(CoordinatorStatsCodecError::UnsupportedVersion(bytes[4]));
+    }
+    if bytes.len() > STATS_LEN {
+        return Err(CoordinatorStatsCodecError::TrailingBytes);
+    }
+    let (body, crc_bytes) = bytes.split_at(STATS_LEN - 4);
+    let stored = u32::from_le_bytes(crc_bytes.try_into().expect("4 bytes"));
+    if crc32(body) != stored {
+        return Err(CoordinatorStatsCodecError::BadChecksum);
+    }
+    let mut counters = [0u64; 10];
+    for (i, counter) in counters.iter_mut().enumerate() {
+        let at = 5 + i * 8;
+        *counter = u64::from_le_bytes(body[at..at + 8].try_into().expect("8 bytes"));
+    }
+    Ok(CoordinatorStats {
+        installs: counters[0],
+        failures: counters[1],
+        refusals: counters[2],
+        timeouts: counters[3],
+        unrepairable: counters[4],
+        fetch: FetchStats {
+            duplicates_ignored: counters[5],
+            rejected_responses: counters[6],
+            unknown_responses: counters[7],
+            timeouts: counters[8],
+            retries: counters[9],
+        },
+    })
 }
 
 /// Which terminal path produced an outcome, so `record` can attribute the
@@ -736,6 +876,138 @@ mod tests {
         assert_eq!(stats.installs, 2);
         assert_eq!(stats.failures, 0);
         assert_eq!(stats.fetch.duplicates_ignored, 2);
+    }
+
+    /// Distinct non-zero value in every counter, so a codec that swaps,
+    /// drops, or zeroes a field cannot round-trip.
+    fn distinct_stats() -> CoordinatorStats {
+        CoordinatorStats {
+            installs: 11,
+            failures: 22,
+            refusals: 33,
+            timeouts: 44,
+            unrepairable: 55,
+            fetch: FetchStats {
+                duplicates_ignored: 66,
+                rejected_responses: 77,
+                unknown_responses: 88,
+                timeouts: 99,
+                retries: 111,
+            },
+        }
+    }
+
+    #[test]
+    fn stats_codec_round_trips_every_counter() {
+        let stats = distinct_stats();
+        let bytes = encode_coordinator_stats(&stats);
+        // Fixed size: magic, version, ten u64 counters, CRC trailer.
+        assert_eq!(bytes.len(), 89);
+        assert_eq!(&bytes[..4], b"FXCS");
+        assert_eq!(bytes[4], 1);
+        assert_eq!(decode_coordinator_stats(&bytes), Ok(stats));
+        // The all-zero snapshot round-trips too.
+        let zero = CoordinatorStats::default();
+        assert_eq!(
+            decode_coordinator_stats(&encode_coordinator_stats(&zero)),
+            Ok(zero)
+        );
+        // Saturating extremes survive exactly, not clamped or wrapped.
+        let maxed = CoordinatorStats {
+            installs: u64::MAX,
+            fetch: FetchStats {
+                retries: u64::MAX - 1,
+                ..FetchStats::default()
+            },
+            ..CoordinatorStats::default()
+        };
+        assert_eq!(
+            decode_coordinator_stats(&encode_coordinator_stats(&maxed)),
+            Ok(maxed)
+        );
+    }
+
+    #[test]
+    fn decoded_snapshot_seeds_a_coordinator_that_keeps_counting() {
+        let source = store_with(3);
+        let seed = distinct_stats();
+        let restored = decode_coordinator_stats(&encode_coordinator_stats(&seed)).unwrap();
+        let mut c = RepairCoordinator::with_stats(config(4, 10, 1), restored);
+        // Seeding reproduces the exact counters, fetch counters included.
+        assert_eq!(c.stats(), seed);
+
+        // One successful repair increments installs from the seeded
+        // value; a duplicate response increments only its own counter,
+        // exactly once despite a duplicate confirmation.
+        ingest_pair(&mut c, 0);
+        let request = c.tick(0).requests[0];
+        let response = respond(NodeId(1), &source, &request);
+        let install = c.on_response(1, response.clone()).installs[0].clone();
+        c.on_response(1, response);
+        c.record_install(2, install.id, Ok(()));
+        c.record_install(2, install.id, Ok(()));
+        let stats = c.stats();
+        assert_eq!(stats.installs, seed.installs + 1);
+        assert_eq!(stats.fetch.duplicates_ignored, 67);
+        // Untouched counters keep their seeded values.
+        assert_eq!(stats.failures, seed.failures);
+        assert_eq!(stats.refusals, seed.refusals);
+        assert_eq!(stats.timeouts, seed.timeouts);
+        assert_eq!(stats.unrepairable, seed.unrepairable);
+        assert_eq!(stats.fetch.rejected_responses, 77);
+        assert_eq!(stats.fetch.unknown_responses, 88);
+        assert_eq!(stats.fetch.timeouts, 99);
+        assert_eq!(stats.fetch.retries, 111);
+    }
+
+    #[test]
+    fn stats_codec_rejects_corrupt_truncated_and_unknown_version() {
+        let bytes = encode_coordinator_stats(&distinct_stats());
+
+        // Every proper prefix is truncated, never a partial snapshot.
+        for len in 0..bytes.len() {
+            assert_eq!(
+                decode_coordinator_stats(&bytes[..len]),
+                Err(CoordinatorStatsCodecError::Truncated),
+                "prefix of {len} bytes"
+            );
+        }
+        // Trailing bytes are rejected, not ignored.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_coordinator_stats(&trailing),
+            Err(CoordinatorStatsCodecError::TrailingBytes)
+        );
+        // Unknown version is named, even with an otherwise valid body.
+        let mut unknown = bytes.clone();
+        unknown[4] = 2;
+        assert_eq!(
+            decode_coordinator_stats(&unknown),
+            Err(CoordinatorStatsCodecError::UnsupportedVersion(2))
+        );
+        // Foreign magic is named, including in a short buffer.
+        let mut foreign = bytes.clone();
+        foreign[0] ^= 0xFF;
+        assert_eq!(
+            decode_coordinator_stats(&foreign),
+            Err(CoordinatorStatsCodecError::BadMagic)
+        );
+        assert_eq!(
+            decode_coordinator_stats(b"XXXX"),
+            Err(CoordinatorStatsCodecError::BadMagic)
+        );
+        // A flipped bit anywhere in the counters or the CRC trailer is
+        // caught by the checksum, never restored as a wrong counter.
+        for at in [5, 20, 44, 84, 88] {
+            let mut corrupt = bytes.clone();
+            corrupt[at] ^= 0x01;
+            assert_eq!(
+                decode_coordinator_stats(&corrupt),
+                Err(CoordinatorStatsCodecError::BadChecksum),
+                "flip at byte {at}"
+            );
+        }
     }
 
     #[test]
